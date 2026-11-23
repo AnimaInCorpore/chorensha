@@ -29,6 +29,7 @@ PICTURE_VBLS_MAX=4 ; The slowest picture cadence finish_picture settles on, in V
 PICTURE_EARLY=8 ; Pictures in a row that are ready a VBL early before a cadence of 2 VBLs gets faster (a quarter of them at 3, an eighth at 4).
 SPRITE_GROUP=4 ; Sprites draw_sprites draws between its throttle checks (a power of 2).
 MASK_HASH_SIZE=4096 ; Hash table for finding equal sprite masks.
+RESTORE_DATA_END=12 ; Restore data's last jump: from a copy loop's .jump past its JMP.
 
 ; ------------------------------------------------------------------------------
 	text
@@ -528,8 +529,9 @@ convert_sprite_to_restore_data:
 
 	dbf		d7,.lines_loop
 
-	move	#-1,(a2)+
-	
+	clr		(a2)+ ; End: no offset, and a jump out of the copy loop.
+	move	#RESTORE_DATA_END,(a2)+
+
 	move.l	a2,free_compiled_objects_address
 	
 	movem.l	(sp)+,d0-a6
@@ -1700,6 +1702,9 @@ clear_text:
 .draw:
 	movem.l	d0-a6,-(sp)
 
+	moveq	#0,d1 ; The offsets are words read into d1's low word, and ADDA.L
+	; costs 2 clocks against ADDA.W's 4 (the 68030's sign extension).
+
 	lea		text_infos,a3
 	
 	bra		.start
@@ -1711,13 +1716,11 @@ clear_text:
 	move.l	(a3)+,a0
 	
 	bra		.jump
-	
-.sprite_loop:
-	add		d0,a1
-	add		d0,a2
-	
-	move	(a0)+,d0
-	jmp		.jump(pc,d0.w)
+
+	; Each run: an offset to its first pixel, then a jump back into this
+	; block by its length. The copies fall through to the next run, and the
+	; last jump (RESTORE_DATA_END) leaves past the JMP, so the loop takes no
+	; branch of its own.
 
 	rept 16
 
@@ -1726,10 +1729,17 @@ clear_text:
 	endr
 
 .jump:
+	move	(a0)+,d1
+	adda.l	d1,a1
+	adda.l	d1,a2
 	move	(a0)+,d0
-	bpl		.sprite_loop
+	jmp		.jump(pc,d0.w)
 	
 .start:
+	ifne	.start-.jump-RESTORE_DATA_END
+	fail	"RESTORE_DATA_END must lead from .jump to .start"
+	endif
+
 	tst		raster_stages_left
 	bgt		.start2
 
@@ -1743,6 +1753,7 @@ clear_text:
 .resume:
 	movem.l	d0-a6,-(sp)
 
+	moveq	#0,d1
 	move.l	next_text_infos_address,a3
 	
 .start2:
@@ -1909,6 +1920,9 @@ clear_sprites_dsp:
 	btst	#0,$ffffa202.w ; renders no music while it does, so after the
 	beq		*-6 ; first word they come without polling.
 
+	moveq	#0,d0 ; The offsets are words read into d0's low word, and ADDA.L
+	; costs 2 clocks against ADDA.W's 4 (the 68030's sign extension).
+
 	bra		.rle_loop
 
 	; Even-length runs jump into this block and finish at the BRA.W.
@@ -1939,8 +1953,8 @@ clear_sprites_dsp:
 
 .rle_loop:
 	move	(a1),d0
-	adda.w	d0,a2
-	adda.w	d0,a3
+	adda.l	d0,a2
+	adda.l	d0,a3
 
 	move	(a1),d1
 
@@ -2427,14 +2441,8 @@ clear_sprites:
 	sub.l	d1,d0
 	lea		(a4,d0.l),a1
 
+	moveq	#0,d2
 	bra		.jump
-	
-.sprite_loop:
-	add		d0,a1
-	add		d0,a2
-	
-	move	(a0)+,d0
-	jmp		.jump(pc,d0.w)
 
 	move	(a1)+,(a2)+
 	move	(a1)+,(a2)+
@@ -2454,10 +2462,17 @@ clear_sprites:
 	move	(a1)+,(a2)+
 
 .jump:
+	move	(a0)+,d2 ; The restore data as in clear_text.
+	adda.l	d2,a1
+	adda.l	d2,a2
 	move	(a0)+,d0
-	bpl		.sprite_loop
-	
+	jmp		.jump(pc,d0.w)
+
 .start:
+	ifne	.start-.jump-RESTORE_DATA_END
+	fail	"RESTORE_DATA_END must lead from .jump to .start"
+	endif
+
 	move.l	(a3)+,d0
 	bne		.loop
 
@@ -2746,7 +2761,7 @@ display_text_state_address:
 	dc.l	text_state2
 
 text_no_restore: ; Restore data of a list entry that only draws.
-	dc		-1
+	dc		0,RESTORE_DATA_END
 
 raster_stages: ; Timer B interrupts until the throttle line: 1, or 2 if doubled.
 	dc		1
