@@ -1621,71 +1621,125 @@ translate_palettes:
 ;	rts
 
 ;.start_translating:
-	movem.l	d0-a6,-(sp)
+	movem.l	d0-d2/d7/a0-a3/a6,-(sp)
 
-	; Only if the game's palette has changed since the last translation
-	; (the translation table is fixed after initialize_graphics).
+	; Only the colours that have changed since the last translation (the
+	; translation table is fixed after initialize_graphics): in most pictures
+	; the game cycles one colour in about ten of the palettes, and nothing else.
 
 	lea		L_00E82000+$200,a0
 	lea		translated_palette_source,a3
-
-	tst.b	palette_translated
-	beq.s	.translate
-
-	moveq	#16*16/2/4-1,d7
-
-.compare:
-	cmpm.l	(a0)+,(a3)+
-	bne.s	.changed
-	cmpm.l	(a0)+,(a3)+
-	bne.s	.changed
-	cmpm.l	(a0)+,(a3)+
-	bne.s	.changed
-	cmpm.l	(a0)+,(a3)+
-	dbne	d7,.compare
-	beq		.unchanged
-
-.changed:
-	lea		L_00E82000+$200,a0
-	lea		translated_palette_source,a3
-
-.translate:
-	st		palette_translated
-
 	lea		color_translation_table,a1
 	lea		translated_palettes,a2
 
-	clr.l	d0
+	tst.b	palette_translated
+	bne.s	.compare
 
-	move	#16*16/16-1,d7
+	st		palette_translated
 
-.loop:
-	rept 16
+	moveq	#16*16/2-1,d7 ; The first time: a copy that differs everywhere.
 
-	move	(a0)+,d0
-	move	d0,(a3)+
-	move	(a1,d0.l*2),d1
-	move	d1,(a2)+
-	move	d1,(a2)+
+.invert:
+	move.l	(a0)+,d1
+	not.l	d1
+	move.l	d1,(a3)+
 
-	endr
+	dbf		d7,.invert
 
-	dbf		d7,.loop
+	lea		-16*16*2(a0),a0
+	lea		-16*16*2(a3),a3
 
-	; Colour 2 holds colour 1 in its low word: the drawing code has d0
-	; for both (see convert_sprite_to_drawing_code).
-
-	lea		translated_palettes,a2
+.compare:
+	moveq	#0,d0
 	moveq	#16-1,d7
 
-.colour_1:
+.palette:
+	cmpm.l	(a0)+,(a3)+ ; Colours 0 and 1.
+	beq.s	.same_0
+
+	move.l	a2,a6
+	bsr		.pair
+
+	move	4(a2),2*4+2(a2) ; Colour 2 holds colour 1 in its low word: the
+	; drawing code has d0 for both (see convert_sprite_to_drawing_code).
+
+.same_0:
+	cmpm.l	(a0)+,(a3)+ ; Colours 2 and 3.
+	beq.s	.same_1
+
+	lea		2*4(a2),a6
+	bsr		.pair
+
 	move	4(a2),2*4+2(a2)
+
+.same_1:
+	cmpm.l	(a0)+,(a3)+
+	beq.s	.same_2
+
+	lea		4*4(a2),a6
+	bsr		.pair
+
+.same_2:
+	cmpm.l	(a0)+,(a3)+
+	beq.s	.same_3
+
+	lea		6*4(a2),a6
+	bsr		.pair
+
+.same_3:
+	cmpm.l	(a0)+,(a3)+
+	beq.s	.same_4
+
+	lea		8*4(a2),a6
+	bsr		.pair
+
+.same_4:
+	cmpm.l	(a0)+,(a3)+
+	beq.s	.same_5
+
+	lea		10*4(a2),a6
+	bsr		.pair
+
+.same_5:
+	cmpm.l	(a0)+,(a3)+
+	beq.s	.same_6
+
+	lea		12*4(a2),a6
+	bsr		.pair
+
+.same_6:
+	cmpm.l	(a0)+,(a3)+
+	beq.s	.same_7
+
+	lea		14*4(a2),a6
+	bsr		.pair
+
+.same_7:
 	lea		16*4(a2),a2
 
-	dbf		d7,.colour_1
+	dbf		d7,.palette
 
-.unchanged:
-	movem.l	(sp)+,d0-a6
+	movem.l	(sp)+,d0-d2/d7/a0-a3/a6
+
+	rts
+
+	; The long just compared: copy it, and translate its two colours to a6.
+
+.pair:
+	move.l	-4(a0),d2
+	move.l	d2,-4(a3)
+
+	swap	d2
+	move	d2,d0
+	move	(a1,d0.l*2),d1
+	move	d1,(a6)+
+	move	d1,(a6)+
+
+	swap	d2
+	move	d2,d0
+	move	(a1,d0.l*2),d1
+	move	d1,(a6)+
+	move	d1,(a6)
 
 	rts
 
