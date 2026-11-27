@@ -23,13 +23,17 @@ SCREEN_BUFFER_SIZE=(16+512+256+16)*256*2*2
 SCREEN_DISPLAY_OFFSET=16*2+16*256*2*2
 TOTAL_NUMBER_OF_SPRITES=1885
 TOTAL_NUMBER_OF_CHARACTERS=128 ; 4096 / (4 * 8) = 128
-SPRITE_THROTTLE_DISPLAY_LINES=170 ; 240*3/4 = 180
+SPRITE_THROTTLE_DISPLAY_LINES=170 ; 240*3/4 = 180; the most the throttle line goes down to (throttle_lines).
+THROTTLE_LINES_MIN=40 ; The throttle line when the game needs the frame for itself.
+THROTTLE_LINES_DOWN=40 ; Lines the throttle line moves up the picture after a frame the game did not finish in time,
+THROTTLE_LINES_UP=1 ; and down after one it finished.
 REDRAW_VBLS=4 ; A picture of an unchanged sprite list at most this often.
+LIST_SLOTS=4 ; Sprite lists kept, so that a picture can draw the one that belongs to its VBL.
+PICTURE_LATENCY=2 ; From the VBL a sprite list is finished in to the VBL that shows its picture.
 PICTURE_VBLS_MAX=4 ; The slowest picture cadence finish_picture settles on, in VBLs.
-PICTURE_EARLY=8 ; Pictures in a row that are ready a VBL early before a cadence of 2 VBLs gets faster (a quarter of them at 3, an eighth at 4).
+PICTURE_EARLY=4 ; Pictures in a row that are ready a VBL early before a cadence of 2 VBLs gets faster (a quarter of them at 3, an eighth at 4, at least one).
 SPRITE_GROUP=4 ; Sprites draw_sprites draws between its throttle checks (a power of 2).
 MASK_HASH_SIZE=4096 ; Hash table for finding equal sprite masks.
-RESTORE_DATA_END=12 ; Restore data's last jump: from a copy loop's .jump past its JMP.
 
 ; ------------------------------------------------------------------------------
 	text
@@ -46,10 +50,12 @@ initialize_graphics:
 
 	move.l	d0,physbase
 
-	; Allocate screen buffers (16 bytes boundary, ST-RAM only).
+	; Allocate screen buffers (16 bytes boundary, ST-RAM only): three, so
+	; that the next picture can be drawn while a finished one waits for its
+	; VBL (see finish_picture).
 
 	move	#0,-(sp)
-	move.l	#SCREEN_BUFFER_SIZE*2+16,-(sp)
+	move.l	#SCREEN_BUFFER_SIZE*3+16,-(sp)
 	move	#68,-(sp)
 	trap	#1
 	addq.l	#8,sp
@@ -68,6 +74,9 @@ initialize_graphics:
 	move.l	d0,display_screen_address
 	add.l	#SCREEN_BUFFER_SIZE,d0
 	move.l	d0,work_screen_address
+	add.l	#SCREEN_BUFFER_SIZE,d0
+	move.l	d0,spare_screen_address
+	sub.l	#SCREEN_BUFFER_SIZE,d0
 
 	add.l	#SCREEN_DISPLAY_OFFSET,d0
 	move.l	d0,display_window_address
@@ -205,6 +214,21 @@ initialize_graphics:
 	add.l	#256*2*2,a1
 
 	dbf		d7,.copy_loop2
+
+	; The third screen: as the work screen.
+
+	move.l	work_screen_address,a0
+	move.l	spare_screen_address,a1
+	move.l	#SCREEN_BUFFER_SIZE/16-1,d7
+
+.copy_loop3:
+	move.l	(a0)+,(a1)+
+	move.l	(a0)+,(a1)+
+	move.l	(a0)+,(a1)+
+	move.l	(a0)+,(a1)+
+
+	subq.l	#1,d7
+	bpl.s	.copy_loop3
 
 	; Build color translation table.
 
@@ -529,9 +553,8 @@ convert_sprite_to_restore_data:
 
 	dbf		d7,.lines_loop
 
-	clr		(a2)+ ; End: no offset, and a jump out of the copy loop.
-	move	#RESTORE_DATA_END,(a2)+
-
+	move	#-1,(a2)+
+	
 	move.l	a2,free_compiled_objects_address
 	
 	movem.l	(sp)+,d0-a6
@@ -1198,11 +1221,48 @@ prepare_sprite_infos:
 	lea		SPRITE_DATA_TABLE,a0
 	move.l	CURRENT_SPRITE_DATA_ENTRY,d7
 	sub.l	a0,d7
-	beq		.skip_all
+	beq		.no_sprites
 
 	move.l	d7,(sp) ; Return number of prepared sprites.
 
-	move.l	work_sprite_infos_address,a3
+	; The slot for this list: an empty one, else the one with the oldest
+	; list. A picture reads its list in one go (process_sprite_infos, in
+	; the VBL handler or the game's VSYNC wait), so it never reads this one
+	; while it is written here: it is not ready meanwhile.
+
+	lea		list_ready,a1
+	lea		list_vbls,a2
+	moveq	#0,d0 ; The slot.
+	moveq	#-1,d3 ; Its list's age in VBLs.
+	moveq	#0,d1
+
+.slot:
+	tst.b	(a1,d1.w)
+	beq.s	.empty_slot
+
+	move	renderer_vbls,d2
+	sub		(a2,d1.w*2),d2
+	cmp		d3,d2
+	ble.s	.next_slot
+
+	move	d2,d3
+	move	d1,d0
+
+.next_slot:
+	addq	#1,d1
+	cmp		#LIST_SLOTS,d1
+	bne.s	.slot
+
+	bra.s	.slot_chosen
+
+.empty_slot:
+	move	d1,d0
+
+.slot_chosen:
+	sf		(a1,d0.w) ; Not ready while it is written.
+	move	d0,list_writing
+	lea		list_addresses,a3
+	move.l	(a3,d0.w*4),a3
 
 	lsr		#3,d7
 	move	d7,(a3)+
@@ -1276,12 +1336,20 @@ prepare_sprite_infos:
 	dbf		d7,.reorder_loop
 	
 .skip_all:
-	move.l	work_sprite_infos_address,d0
-	move.l	display_sprite_infos_address,work_sprite_infos_address
-	move.l	d0,display_sprite_infos_address
-	move	L_00E80000+$22,game_list_scroll ; The CRTC's Y scroll of the slow graphic layer.
+	; The list is ready, with the VBL it belongs to and the CRTC's Y
+	; scroll of the slow graphic layer. A frame without sprites leaves the
+	; lists as they are.
+
+	move	list_writing,d0
+	lea		list_vbls,a0
+	move	renderer_vbls,(a0,d0.w*2)
+	lea		list_scrolls,a0
+	move	L_00E80000+$22,(a0,d0.w*2)
+	lea		list_ready,a0
+	st		(a0,d0.w)
 	addq	#1,game_list_serial ; A new list for render_idle.
-	
+
+.no_sprites:
 	movem.l	(sp)+,d0-a6
 
 	move.l	#SPRITE_DATA_TABLE,CURRENT_SPRITE_DATA_ENTRY
@@ -1295,22 +1363,133 @@ prepare_sprite_infos:
 process_sprite_infos:
 	movem.l	d0-a6,-(sp)
 
-	; A picture of a new sprite list from the game; the same list again only
-	; after a few VBLs (for the text layer, in case the game stops sending
-	; sprites). Meanwhile the game gets the time: its VBL routine runs once
-	; the renderer returns.
+	; The picture's list. A picture is shown PICTURE_LATENCY VBLs after the
+	; VBL its list was finished in, so the sprites and the background move
+	; on screen by as many game steps as VBLs have passed. The list wanted
+	; is the one a cadence after the last picture's (every second list at a
+	; cadence of 2 VBLs); if the game skipped that VBL, the next one. A list
+	; that can no longer be shown in time is passed over for the newest,
+	; and the cadence gets slower, as for a late picture (finish_picture).
+	; If there is none from the wanted VBL on, the newest again only after a
+	; few VBLs (for the text layer, in case the game stops sending sprites).
+	; Meanwhile the game gets the time: its VBL routine runs once the
+	; renderer returns.
 
-	move	game_list_serial,d0
-	cmp		drawn_list_serial,d0
-	bne.s	.new
+	move	last_list_vbl,d5
+	add		picture_wait,d5
+	addq	#1,d5 ; The VBL of the list wanted.
 
+	lea		list_ready,a1
+	lea		list_vbls,a2
+	moveq	#-1,d6 ; The first ready list from the wanted VBL on,
+	move	#$7fff,d4 ; VBLs after it;
+	moveq	#-1,d3 ; the newest list,
+	move	#$7fff,d2 ; its age in VBLs.
+	moveq	#LIST_SLOTS-1,d1
+
+.find:
+	tst.b	(a1,d1.w)
+	beq.s	.find_next
+
+	move	(a2,d1.w*2),d0
+	sub		d5,d0
+	bmi.s	.newest
+
+	cmp		d4,d0
+	bge.s	.newest
+
+	move	d0,d4
+	move	d1,d6
+
+.newest:
+	move	renderer_vbls,d0
+	sub		(a2,d1.w*2),d0
+	cmp		d2,d0
+	bge.s	.find_next
+
+	move	d0,d2
+	move	d1,d3
+
+.find_next:
+	dbf		d1,.find
+
+	tst		d3
+	bmi		.not_now ; No list yet.
+
+	tst		d6
+	bpl.s	.wanted
+
+	; Waiting for the wanted list. If the renderer waits already before
+	; the list a faster cadence would take comes, and still when it is
+	; there, it has time to spare (see finish_picture).
+
+	tst		picture_wait
+	beq.s	.no_spare
+
+	move	(a2,d3.w*2),d0
+	sub		last_list_vbl,d0
+	cmp		picture_wait,d0
+	bge.s	.faster_list
+
+	st		renderer_waiting ; Before the faster cadence's list.
+
+	bra.s	.no_spare
+
+.faster_list:
+	tst.b	renderer_waiting
+	beq.s	.no_spare
+
+	st		list_waited
+
+.no_spare:
 	move	renderer_vbls,d0
 	sub		drawn_list_vbl,d0
 	cmp		#REDRAW_VBLS,d0
 	bcs		.not_now
 
-.new:
-	move.l	display_sprite_infos_address,a0
+	move	d3,d6 ; The newest again.
+
+	bra.s	.take
+
+.wanted:
+	move	(a2,d6.w*2),d0
+	add		#PICTURE_LATENCY,d0
+	sub		renderer_vbls,d0
+	subq	#1,d0 ; Its VBL less the next one.
+	bpl.s	.take
+
+	move	d3,d6 ; Too late: the newest.
+	clr		early_pictures
+
+	cmp		#PICTURE_VBLS_MAX-1,picture_wait
+	bcc.s	.take
+
+	addq	#1,picture_wait
+
+.take:
+	lea		list_addresses,a0
+	move.l	(a0,d6.w*4),a0
+	move.l	a0,picture_list
+	move	(a2,d6.w*2),d0
+	move	d0,last_list_vbl
+	lea		list_scrolls,a1
+	move	(a1,d6.w*2),picture_scroll
+
+	; Due PICTURE_LATENCY VBLs after its list, but not before the next VBL:
+	; an old list (the newest again, or the game had none for a while) is
+	; due as if it had just come.
+
+	add		#PICTURE_LATENCY,d0
+	move	renderer_vbls,d1
+	addq	#1,d1
+	cmp		d1,d0
+	bpl.s	.due_set
+
+	move	renderer_vbls,d0
+	add		#PICTURE_LATENCY,d0
+
+.due_set:
+	move	d0,picture_due
 
 	clr.l	d7
 	move	(a0)+,d7
@@ -1323,19 +1502,9 @@ process_sprite_infos:
 .start:
 	move	game_list_serial,drawn_list_serial
 	move	renderer_vbls,drawn_list_vbl
-
-	; A picture that starts late (the game had no list) is not behind the
-	; cadence: it is due at the next VBL (see finish_picture).
-
-	move	renderer_vbls,d0
-	sub		show_due,d0
-	bmi.s	.cadence_set
-
-	move	renderer_vbls,d0
-	addq	#1,d0
-	move	d0,show_due
-
-.cadence_set:
+	move.b	list_waited,picture_spare
+	sf		list_waited
+	sf		renderer_waiting
 
 	; Scrolling. Each screen holds the whole background (512 lines and
 	; the first 256 again), and the display moves over it: the picture's
@@ -1344,7 +1513,7 @@ process_sprite_infos:
 	; restore runs and the old text are taken away there, and the DSP gets
 	; the lines the display has moved since (see dsprite.asm).
 
-	move	game_list_scroll,d0 ; The X68000 shows line (y + scroll) & 511.
+	move	picture_scroll,d0 ; The X68000 shows line (y + scroll) & 511.
 	and		#$1ff,d0
 	move	work_background_position,d1 ; Of the work screen's last picture.
 	move	d0,work_background_position
@@ -1507,7 +1676,7 @@ process_sprite_infos:
 
 	move	(sp)+,sr ; The transfer is over: the VBL may come again.
 
-	move.l	display_sprite_infos_address,a0
+	move.l	picture_list,a0
 	addq.l	#2,a0
 
 	; The drawing entry of each sprite (see convert_sprite_to_drawing_code):
@@ -1745,55 +1914,36 @@ translate_palettes:
 
 ; ------------------------------------------------------------------------------
 
+; The first stage that draws. The work screen is never the one on display
+; (see finish_picture).
+;
+; A character is taken away by restoring its whole cell from the background:
+; four longs a line cost less than the runs of its own pixels (about half).
+; The sprites are drawn after this, and the restore runs leave them alone.
+
 clear_text:
-	tst.b	flip_pending ; The first stage that draws: the work screen is
-	beq.s	.draw ; still on display until the VBL handler has set the
-	; last flip's address.
-	move.l	#clear_text,next_graphics_routine
-
-	rts
-
-.draw:
 	movem.l	d0-a6,-(sp)
 
-	moveq	#0,d1 ; The offsets are words read into d1's low word, and ADDA.L
-	; costs 2 clocks against ADDA.W's 4 (the 68030's sign extension).
+	lea		text_restores,a3
 
-	lea		text_infos,a3
-	
 	bra		.start
 
 .loop:
-	move.l	d0,a2
-	move.l	(a3)+,a1
-	addq.l	#4,a3
-	move.l	(a3)+,a0
-	
-	bra		.jump
+	move.l	d0,a2 ; The cell on the screen,
+	move.l	(a3)+,a1 ; and in the background.
 
-	; Each run: an offset to its first pixel, then a jump back into this
-	; block by its length. The copies fall through to the next run, and the
-	; last jump (RESTORE_DATA_END) leaves past the JMP, so the loop takes no
-	; branch of its own.
+	rept 8
 
-	rept 16
+	move.l	(a1)+,(a2)+
+	move.l	(a1)+,(a2)+
+	move.l	(a1)+,(a2)+
+	move.l	(a1)+,(a2)+
+	lea		256*2*2-8*2(a1),a1
+	lea		256*2*2-8*2(a2),a2
 
-	move	(a1)+,(a2)+
-	
 	endr
 
-.jump:
-	move	(a0)+,d1
-	adda.l	d1,a1
-	adda.l	d1,a2
-	move	(a0)+,d0
-	jmp		.jump(pc,d0.w)
-	
 .start:
-	ifne	.start-.jump-RESTORE_DATA_END
-	fail	"RESTORE_DATA_END must lead from .jump to .start"
-	endif
-
 	tst		raster_stages_left
 	bgt		.start2
 
@@ -1807,7 +1957,6 @@ clear_text:
 .resume:
 	movem.l	d0-a6,-(sp)
 
-	moveq	#0,d1
 	move.l	next_text_infos_address,a3
 	
 .start2:
@@ -1921,7 +2070,7 @@ clear_sprites_dsp:
 	; frame, as the runs must not hold the VBL off.
 
 	addq	#1,d3
-	mulu	#SPRITE_THROTTLE_DISPLAY_LINES,d3
+	mulu	throttle_lines,d3
 	sub		d1,d3 ; Events since the VBL.
 	move	frame_events,d2
 	sub		d3,d2
@@ -1931,7 +2080,7 @@ clear_sprites_dsp:
 
 .before_throttle:
 	subq	#1,d2
-	mulu	#SPRITE_THROTTLE_DISPLAY_LINES,d2
+	mulu	throttle_lines,d2
 	add		d1,d2
 
 .events_left:
@@ -1974,8 +2123,7 @@ clear_sprites_dsp:
 	btst	#0,$ffffa202.w ; renders no music while it does, so after the
 	beq		*-6 ; first word they come without polling.
 
-	moveq	#0,d0 ; The offsets are words read into d0's low word, and ADDA.L
-	; costs 2 clocks against ADDA.W's 4 (the 68030's sign extension).
+	moveq	#0,d0 ; Zero-extend each DSP offset for the faster ADDA.L.
 
 	bra		.rle_loop
 
@@ -2047,36 +2195,49 @@ prepare_text:
 	movem.l	d0-a6,-(sp)
 
 	; The text work of this picture, from what the work screen shows
-	; (its text state) and what the game wants now. A cell whose character
-	; has changed gets the old one restored (clear_text, before the
-	; sprites) and the new one drawn (draw_text, after the restore runs).
-	; An unchanged cell is drawn again only if sprites touch it: those of
-	; this picture, or those of the screen's last picture, which the
-	; restore runs take away together with the character's pixels on them.
-	; All other text stays as it is on the screen.
+	; (its text state) and what the game wants now, as two lists: the
+	; characters to restore (text_restores: clear_text, before the sprites)
+	; and those to draw (text_draws: draw_text, after the restore runs). A
+	; cell whose character has changed gets the old one restored and the
+	; new one drawn. An unchanged cell is drawn again only if sprites touch
+	; it: those of this picture, or those of the screen's last picture,
+	; which the restore runs take away together with the character's pixels
+	; on them. All other text stays as it is on the screen.
 	;
 	; The text does not scroll, so when the display has moved over the
 	; screen since its last picture (text_move), every character shown is
 	; restored where it was drawn and every character wanted is drawn at
-	; its new place, as two list entries.
+	; its new place (.moved_line): while the background scrolls, that is
+	; every picture.
 	;
 	; process_sprite_infos marks the cells by the sprites' coordinates.
+	;
+	; d0 the line's cells still to do, d1 the cells sprites touch, d2 the
+	; wanted cells, d3 the shown cells (bit 31 = the left cell; bfffo's
+	; offset is the cell), d4/d5 the shown/wanted character, d6 the cell,
+	; d7 its screen address. a2 and a4 the draw and restore lists; the
+	; font goes through TEXT_GRAPHICS_ADDRESS: per character its drawing
+	; code (clear_text restores whole cells).
 
 	lea		text_bitmaps+32*4,a0 ; The cells with a character, per line.
 	lea		text_matrix,a1
-	move.l	TEXT_GRAPHICS_ADDRESS,a2
 	move.l	work_text_state_address,a3
 	lea		TEXT_STATE_LINES(a3),a6
-	lea		text_infos,a4
+	lea		text_restores,a4
+	lea		text_draws,a2
 	move.l	work_screen_address,a5
 	move.l	#background_image,d7
 	sub.l	a5,d7 ; From a screen address to the background's.
+	move.l	d7,text_background_offset
 	add.l	#SCREEN_DISPLAY_OFFSET,a5
 	moveq	#0,d0
 	move	work_background_position,d0
 	lsl.l	#8,d0
 	lsl.l	#2,d0
 	add.l	d0,a5
+
+	tst.l	text_move
+	bne		.moved_line
 
 .line:
 	move.l	(a0),d2 ; Wanted.
@@ -2088,128 +2249,149 @@ prepare_text:
 	move.l	(a6),d3 ; Shown.
 	move.l	d2,d0
 	or.l	d3,d0
-	beq		.skip_line
-
-	moveq	#32-1,d6 ; The cell's bit.
+	beq.s	.next_line
 
 .cell:
-	btst	d6,d0
-	beq	.next_cell
+	bfffo	d0{0:32},d6
+	bfclr	d0{d6:1}
 
 	moveq	#0,d4
-	move.b	(a3),d4 ; Shown (0: none).
+	move.b	(a3,d6.w),d4 ; Shown (0: none).
 	moveq	#0,d5
-	btst	d6,d2
-	beq	.compare
+	bftst	d2{d6:1}
+	beq.s	.compare
 
-	move.b	(a1),d5 ; Wanted.
+	move.b	(a1,d6.w),d5 ; Wanted.
 
 .compare:
-	tst.l	text_move
-	bne	.moved
+	move.l	d6,d7
+	lsl.l	#4,d7 ; 8 pixels a cell.
+	add.l	a5,d7
 
 	cmp.b	d4,d5
-	bne	.changed
+	bne.s	.changed
 
-	btst	d6,d1
-	beq	.next_cell
+	bftst	d1{d6:1}
+	beq.s	.next_cell
 
 	lsl		#5,d5
-	beq	.next_cell
+	beq.s	.next_cell
 
-	move.l	a5,(a4)+ ; Draw it again.
-	clr.l	(a4)+
-	move.l	(a2,d5.w),(a4)+
-	move.l	#text_no_restore,(a4)+
+	move.l	d7,(a2)+ ; Draw it again.
+	move.l	([TEXT_GRAPHICS_ADDRESS],d5.w),(a2)+
 
-	bra	.next_cell
-
-.moved:
-	move.b	d5,(a3)
-	bclr	d6,d3
-
-	lsl		#5,d4
-	beq.s	.moved_draw
-
-	move.l	a5,d1 ; The touched cells are not needed here.
-	add.l	text_move,d1
-	move.l	d1,(a4)+ ; Restore it where it was.
-	add.l	d7,d1
-	move.l	d1,(a4)+
-	move.l	#text_no_draw,(a4)+
-	move.l	4(a2,d4.w),(a4)+
-
-.moved_draw:
-	lsl		#5,d5
-	beq		.next_cell
-
-	bset	d6,d3
-
-	move.l	a5,(a4)+ ; Draw it here.
-	clr.l	(a4)+
-	move.l	(a2,d5.w),(a4)+
-	move.l	#text_no_restore,(a4)+
-
-	bra		.next_cell
+	bra.s	.next_cell
 
 .changed:
-	move.b	d5,(a3)
-	bclr	d6,d3
+	move.b	d5,(a3,d6.w)
+	bfclr	d3{d6:1}
 
-	move.l	a5,(a4)+
-	move.l	a5,(a4)
+	lsl		#5,d4
+	beq.s	.changed_draw
+
+	move.l	d7,(a4)+ ; Restore the old one.
+	move.l	text_background_offset,(a4)
 	add.l	d7,(a4)+
 
-	move.l	#text_no_draw,(a4)
+.changed_draw:
 	lsl		#5,d5
-	beq.s	.no_draw
+	beq.s	.next_cell
 
-	bset	d6,d3
-	move.l	(a2,d5.w),(a4)
+	bfset	d3{d6:1}
 
-.no_draw:
-	addq.l	#4,a4
-
-	move.l	#text_no_restore,(a4)
-	lsl		#5,d4
-	beq.s	.no_restore
-
-	move.l	4(a2,d4.w),(a4)
-
-.no_restore:
-	addq.l	#4,a4
+	move.l	d7,(a2)+ ; Draw the new one.
+	move.l	([TEXT_GRAPHICS_ADDRESS],d5.w),(a2)+
 
 .next_cell:
-	addq.l	#1,a1
-	addq.l	#1,a3
-	lea		8*2(a5),a5
-
-	dbf		d6,.cell
+	tst.l	d0
+	bne.s	.cell
 
 	move.l	d3,(a6)
-	lea		256*2*2*8-256*2(a5),a5
 
-	bra.s	.next_line
-
-.skip_line:
+.next_line:
 	lea		32(a1),a1
 	lea		32(a3),a3
 	lea		256*2*2*8(a5),a5
-
-.next_line:
 	addq.l	#4,a0
 	addq.l	#8,a6
 
 	cmp.l	#text_bitmaps+2*32*4,a0
 	bne		.line
 
-	clr.l	(a4) ; End marker.
+	bra		.end
+
+.moved_line:
+	move.l	(a0),d2 ; Wanted.
+	move.l	text_cover-text_bitmaps-32*4(a0),d1
+	clr.l	text_cover-text_bitmaps-32*4(a0)
+	move.l	d1,4(a6) ; For this screen's next picture.
+	move.l	(a6),d3 ; Shown.
+	move.l	d2,d0
+	or.l	d3,d0
+	beq.s	.moved_next_line
+
+.moved_cell:
+	bfffo	d0{0:32},d6
+	bfclr	d0{d6:1}
+
+	moveq	#0,d4
+	move.b	(a3,d6.w),d4 ; Shown (0: none).
+	moveq	#0,d5
+	bftst	d2{d6:1}
+	beq.s	.moved_wanted
+
+	move.b	(a1,d6.w),d5 ; Wanted.
+
+.moved_wanted:
+	move.b	d5,(a3,d6.w)
+	bfclr	d3{d6:1}
+
+	move.l	d6,d7
+	lsl.l	#4,d7 ; 8 pixels a cell.
+	add.l	a5,d7
+
+	lsl		#5,d4
+	beq.s	.moved_draw
+
+	move.l	d7,d1 ; The touched cells are not needed here.
+	add.l	text_move,d1
+	move.l	d1,(a4)+ ; Restore it where it was.
+	add.l	text_background_offset,d1
+	move.l	d1,(a4)+
+
+.moved_draw:
+	lsl		#5,d5
+	beq.s	.moved_next_cell
+
+	bfset	d3{d6:1}
+
+	move.l	d7,(a2)+ ; Draw it here.
+	move.l	([TEXT_GRAPHICS_ADDRESS],d5.w),(a2)+
+
+.moved_next_cell:
+	tst.l	d0
+	bne.s	.moved_cell
+
+	move.l	d3,(a6)
+
+.moved_next_line:
+	lea		32(a1),a1
+	lea		32(a3),a3
+	lea		256*2*2*8(a5),a5
+	addq.l	#4,a0
+	addq.l	#8,a6
+
+	cmp.l	#text_bitmaps+2*32*4,a0
+	bne		.moved_line
+
+.end:
+	clr.l	(a4) ; End markers.
+	clr.l	(a2)
 
 	movem.l	(sp)+,d0-a6
 
 	rts
 
-text_no_draw: ; Draw routine of a list entry that only restores.
 no_sprite: ; Draw routine of an entry that fills draw_sprites' last group.
 	rts
 
@@ -2274,7 +2456,7 @@ build_cell_span:
 draw_text:
 	movem.l	d0-a6,-(sp)
 
-	lea		text_infos,a6
+	lea		text_draws,a6
 
 .colours:
 	lea		translated_palettes+2*4,a5 ; Colour 2 (see convert_sprite_to_drawing_code).
@@ -2284,10 +2466,10 @@ draw_text:
 	tst.l	(a6)
 	beq		.end
 
-	move.l	a6,-(sp)
-	jsr		([8,a6])
+	move.l	a6,-(sp) ; The entry: screen address, drawing code.
+	jsr		([4,a6])
 	move.l	(sp)+,a6
-	lea		16(a6),a6
+	addq.l	#8,a6
 
 	tst		raster_stages_left
 	bgt		.loop
@@ -2314,34 +2496,75 @@ draw_text:
 
 ; ------------------------------------------------------------------------------
 ;
-; The picture is drawn: show it, at a steady cadence. A picture takes the game's
-; latest sprite list when it starts, so the motion on the display is even only
-; if the pictures follow each other at the same distance. Without a cadence, a
-; picture that takes about a frame is shown after one VBL or after two, as it
-; happens to end before a VBL or behind it, and the sprites and the scrolling
-; then move by 0, 1 or 2 game steps a VBL in turns.
+; The picture is drawn: show it at its VBL, picture_due, PICTURE_LATENCY VBLs
+; after the VBL its list was finished in (process_sprite_infos). So the sprites
+; and the scrolling move on the display by as many game steps as VBLs have
+; passed, and evenly if the pictures also follow each other at the same
+; distance: picture_wait + 1 is that cadence in VBLs, the distance between the
+; lists the pictures take.
 ;
-; picture_wait + 1 is the cadence in VBLs, and show_due the VBL that shows the
-; next picture. A picture that is late for it makes the cadence slower by one
-; VBL. One that is ready early is held (flip_held) until the VBL handler shows
-; it at its VBL (show_held_picture), and PICTURE_EARLY of them in a row make
-; the cadence faster again.
+; A picture that is late for its VBL is shown at the next one and makes the
+; cadence slower by one VBL. One that is ready early is held (flip_held) until
+; the VBL handler shows it at its VBL (show_held_picture), and PICTURE_EARLY of
+; them in a row make the cadence faster again, from the next list on.
+;
+; Three screens: the picture is queued (flip_pending until the VBL shows it,
+; or flip_held), and the next one is drawn into the third screen meanwhile
+; (rotate_screens). A picture that is finished while another one is queued
+; waits here for that one's VBL: only then is the screen it leaves free.
 ;
 ; No VBL in between: renderer_vbls must not change here, and the VBL handler
-; reads flip_screen's address.
+; reads show_picture's address.
 
 finish_picture:
+	tst.b	flip_pending ; The queued picture is not on display yet.
+	bne.s	.queue_busy
+	tst.b	flip_held
+	beq.s	.queue_free
+
+.queue_busy:
+	move.l	#finish_picture,next_graphics_routine
+
+	rts
+
+.queue_free:
 	move.l	d0,-(sp)
 	move	sr,-(sp)
 	ori		#$0700,sr
 
 	move	renderer_vbls,d0
 	addq	#1,d0 ; The VBL that would show the picture.
-	sub		show_due,d0
-	bpl.s	.not_early
+	sub		picture_due,d0
+	bmi.s	.early
+	bne.s	.late
 
+	; In time. At a slower cadence the picture's list comes about when the
+	; last picture is shown, so it is seldom early: that the renderer
+	; waited while the list for a faster cadence was there counts as early
+	; too (process_sprite_infos).
+
+	tst.b	picture_spare
+	bne.s	.early
+
+	clr		early_pictures
+
+	bra.s	.show
+
+.late:
+	clr		early_pictures
+
+	cmp		#PICTURE_VBLS_MAX-1,picture_wait
+	bcc.s	.show
+
+	addq	#1,picture_wait ; Late: slower by one VBL.
+
+	bra.s	.show
+
+.early:
 	; The slower the cadence, the fewer early pictures it takes (a quarter
-	; of them at 3 VBLs, an eighth at 4), as they are further apart.
+	; of them at 3 VBLs, an eighth at 4), as they are further apart. The
+	; pictures keep to their lists' VBLs, so a faster cadence changes how
+	; often the display moves, not how far it moves in a VBL.
 
 	addq	#1,early_pictures
 
@@ -2360,20 +2583,21 @@ finish_picture:
 	cmp		#PICTURE_EARLY,early_pictures
 
 .counted:
-	bcs.s	.hold
+	bcs.s	.counted_done
 
 	clr		early_pictures
 
 	tst		picture_wait
-	beq.s	.hold
+	beq.s	.counted_done
 
-	subq	#1,picture_wait ; Faster by one VBL.
-	subq	#1,show_due
-	addq	#1,d0
-	bpl.s	.show ; Which makes this one due.
+	subq	#1,picture_wait ; Faster by one VBL, from the next list on.
 
-.hold:
-	move.l	#held_picture,next_graphics_routine
+.counted_done:
+	tst		d0
+	bpl.s	.show ; In time.
+
+	move	picture_due,queued_due
+	bsr		rotate_screens
 	st		flip_held
 
 	move	(sp)+,sr
@@ -2381,29 +2605,13 @@ finish_picture:
 
 	rts
 
-.not_early:
-	clr		early_pictures
-
-	tst		d0
-	beq.s	.show ; In time.
-
-	cmp		#PICTURE_VBLS_MAX-1,picture_wait
-	bcc.s	.show
-
-	addq	#1,picture_wait ; Late: slower by one VBL.
-
 .show:
-	move	renderer_vbls,d0
-	addq	#2,d0
-	add		picture_wait,d0
-	move	d0,show_due
-
-	bsr		flip_screen
+	bsr		rotate_screens
+	bsr		show_picture
 
 	move	(sp)+,sr
 	move.l	(sp)+,d0
 
-held_picture: ; The stage of a held picture: the VBL handler goes on.
 	rts
 
 ; Called by the VBL handler before it sets the display address: show the held
@@ -2417,17 +2625,12 @@ show_held_picture:
 
 	move	renderer_vbls,d0
 	addq	#1,d0 ; This VBL (restart_raster_throttle counts it later).
-	sub		show_due,d0
+	sub		queued_due,d0
 	bmi.s	.wait
-
-	move	renderer_vbls,d0
-	addq	#2,d0
-	add		picture_wait,d0
-	move	d0,show_due
 
 	sf		flip_held
 
-	bsr		flip_screen
+	bsr		show_picture
 
 .wait:
 	move.l	(sp)+,d0
@@ -2437,28 +2640,40 @@ show_held_picture:
 
 ; ------------------------------------------------------------------------------
 
-flip_screen:
-	movem.l	d0-d1,-(sp)
+; The work screen's picture is drawn: it becomes the display screen, the
+; queued one, and the next picture goes into the spare screen. The screen that
+; was the display screen is still on display (or about to be) and becomes the
+; spare one: it is free once the queued picture is shown, which finish_picture
+; waits for before it rotates again.
+
+rotate_screens:
+	move.l	d0,-(sp)
 
 	move.l	work_screen_address,d0
-	move.l	display_screen_address,work_screen_address
+	move.l	spare_screen_address,work_screen_address
+	move.l	display_screen_address,spare_screen_address
 	move.l	d0,display_screen_address
 
 	move	work_background_position,d0
-	move	display_background_position,work_background_position
+	move	spare_background_position,work_background_position
+	move	display_background_position,spare_background_position
 	move	d0,display_background_position
 
 	move.l	work_text_state_address,d0
-	move.l	display_text_state_address,work_text_state_address
+	move.l	spare_text_state_address,work_text_state_address
+	move.l	display_text_state_address,spare_text_state_address
 	move.l	d0,display_text_state_address
 
-;	move.l	work_sprite_infos_address_old,d0 ; Fixme!
-;	move.l	display_sprite_infos_address_old,work_sprite_infos_address_old
-;	move.l	d0,display_sprite_infos_address_old
+	move.l	(sp)+,d0
 
-;	move.l	work_sprite_infos_address_new,d0 ; Fixme!
-;	move.l	display_sprite_infos_address_new,work_sprite_infos_address_new
-;	move.l	d0,display_sprite_infos_address_new
+	move.l	#process_sprite_infos,next_graphics_routine
+
+	rts
+
+; The display screen's picture goes to the Videl at the next VBL.
+
+show_picture:
+	movem.l	d0-d1,-(sp)
 
 	move	display_background_position,d0
 	move.l	display_screen_address,d1
@@ -2472,8 +2687,6 @@ flip_screen:
 
 	movem.l	(sp)+,d0-d1
 
-	move.l	#process_sprite_infos,next_graphics_routine
-	
 	rts
 
 ; ------------------------------------------------------------------------------
@@ -2495,8 +2708,14 @@ clear_sprites:
 	sub.l	d1,d0
 	lea		(a4,d0.l),a1
 
-	moveq	#0,d2
 	bra		.jump
+	
+.sprite_loop:
+	add		d0,a1
+	add		d0,a2
+	
+	move	(a0)+,d0
+	jmp		.jump(pc,d0.w)
 
 	move	(a1)+,(a2)+
 	move	(a1)+,(a2)+
@@ -2516,17 +2735,10 @@ clear_sprites:
 	move	(a1)+,(a2)+
 
 .jump:
-	move	(a0)+,d2 ; The restore data as in clear_text.
-	adda.l	d2,a1
-	adda.l	d2,a2
 	move	(a0)+,d0
-	jmp		.jump(pc,d0.w)
-
+	bpl		.sprite_loop
+	
 .start:
-	ifne	.start-.jump-RESTORE_DATA_END
-	fail	"RESTORE_DATA_END must lead from .jump to .start"
-	endif
-
 	move.l	(a3)+,d0
 	bne		.loop
 
@@ -2552,34 +2764,22 @@ graphics_engine:
 ; game waits for that anyway.
 
 render_idle:
+	st		game_waited ; The game finished its frame (restart_raster_throttle).
+
 	move.l	d0,-(sp)
 
 	tst.b	runs_wait_vbl ; The restore runs wait for the next frame.
 	bne.s	.done
 
-	tst.b	flip_held ; The picture waits for its VBL (finish_picture).
-	bne.s	.done
+	; A new picture may start while the last one waits for its VBL: it
+	; goes into the third screen (see finish_picture).
 
 	cmp.l	#process_sprite_infos,next_graphics_routine
-	bne.s	.in_progress ; A picture in progress.
-
-	; A new picture may start before the VBL handler has set the last
-	; flip's address: the stages up to clear_text leave the screen alone
-	; (they send the list to the DSP, which then works on the runs during
-	; the wait), and clear_text waits for the VBL (flip_pending).
+	bne.s	.work ; A picture in progress.
 
 	move	game_list_serial,d0
 	cmp		drawn_list_serial,d0
 	beq.s	.done ; Nothing new from the game.
-
-	bra.s	.work
-
-.in_progress:
-	cmp.l	#clear_text,next_graphics_routine
-	bne.s	.work
-
-	tst.b	flip_pending ; The work screen is still the one on display
-	bne.s	.done ; until the VBL handler has set the new address.
 
 .work:
 	st		renderer_lock
@@ -2602,9 +2802,10 @@ render_idle:
 ; ------------------------------------------------------------------------------
 ;
 ; Called by the VBL handler. The graphics stages yield once the display has
-; reached SPRITE_THROTTLE_DISPLAY_LINES, so that the game keeps the rest of the
-; frame. Timer B counts these lines in event count mode and interrupts every
-; SPRITE_THROTTLE_DISPLAY_LINES events; the handler decrements
+; reached throttle_lines (at most SPRITE_THROTTLE_DISPLAY_LINES, fewer while the
+; game needs more of the frame), so that the game keeps the rest of the frame.
+; Timer B counts these lines in event count mode and interrupts every
+; throttle_lines events; the handler decrements
 ; raster_stages_left, and the stages yield when it is no longer positive.
 ;
 ; A line-doubled VGA mode shows each line twice, so Timer B may count two events
@@ -2619,23 +2820,10 @@ restart_raster_throttle:
 
 	addq	#1,renderer_vbls
 
-	; Between pictures show_due follows the VBLs, so that it never falls
-	; far behind (the comparisons with it are signed).
-
-	cmp.l	#process_sprite_infos,next_graphics_routine
-	bne.s	.cadence_ok
-
-	move	renderer_vbls,d0
-	sub		show_due,d0
-	ble.s	.cadence_ok
-
-	move	renderer_vbls,show_due
-
-.cadence_ok:
 	move	raster_interrupts,d0 ; Timer B interrupts in the last frame.
 	clr		raster_interrupts
-	mulu	#SPRITE_THROTTLE_DISPLAY_LINES,d0
-	add		#SPRITE_THROTTLE_DISPLAY_LINES,d0
+	mulu	throttle_lines,d0
+	add		throttle_lines,d0
 	moveq	#0,d1
 	move.b	$fffffa21.w,d1
 	sub		d1,d0 ; Timer B events in the last frame.
@@ -2656,11 +2844,41 @@ restart_raster_throttle:
 	move	d0,frame_events
 
 .restart:
+	; The game comes first: if it did not reach its VSYNC wait in the last
+	; frame (render_idle), its logic needed more than the frame left it,
+	; and it would skip a step. Then the stages give way higher up the
+	; picture, and go back down slowly while the game keeps up. In the busy
+	; opening of the attract demo the game skipped up to a third of its
+	; steps with the line at 170 (more on VGA, whose frame is shorter).
+
+	move	throttle_lines,d0
+	tst.b	game_waited
+	bne.s	.game_kept_up
+
+	sub		#THROTTLE_LINES_DOWN,d0
+	cmp		#THROTTLE_LINES_MIN,d0
+	bge.s	.throttle_set
+
+	moveq	#THROTTLE_LINES_MIN,d0
+
+	bra.s	.throttle_set
+
+.game_kept_up:
+	addq	#THROTTLE_LINES_UP,d0
+	cmp		#SPRITE_THROTTLE_DISPLAY_LINES,d0
+	ble.s	.throttle_set
+
+	move	#SPRITE_THROTTLE_DISPLAY_LINES,d0
+
+.throttle_set:
+	move	d0,throttle_lines
+	sf		game_waited
+
 	sf		runs_wait_vbl ; The deferred restore runs may go now.
 	move	raster_stages,raster_stages_left
 
 	clr.b	$fffffa1b.w
-	move.b	#SPRITE_THROTTLE_DISPLAY_LINES,$fffffa21.w
+	move.b	d0,$fffffa21.w
 	move.b	#8,$fffffa1b.w
 
 	movem.l	(sp)+,d0-d1
@@ -2799,14 +3017,11 @@ free_compiled_objects_address:
 next_sprite_infos_address:
 	dc.l	sprite_infos3
 
-display_sprite_infos_address:
-	dc.l	emulated_sprite_infos1
+list_addresses: ; The sorted sprite lists (prepare_sprite_infos): count, then x, y, pattern, info.
+	dc.l	emulated_sprite_infos1,emulated_sprite_infos2,emulated_sprite_infos3,emulated_sprite_infos4
 
-work_sprite_infos_address:
-	dc.l	emulated_sprite_infos2
-
-next_text_infos_address:
-	dc.l	text_infos
+next_text_infos_address: ; Where clear_text or draw_text goes on.
+	dc.l	text_restores
 
 work_text_state_address:
 	dc.l	text_state1
@@ -2814,11 +3029,14 @@ work_text_state_address:
 display_text_state_address:
 	dc.l	text_state2
 
-text_no_restore: ; Restore data of a list entry that only draws.
-	dc		0,RESTORE_DATA_END
+spare_text_state_address:
+	dc.l	text_state3
 
 raster_stages: ; Timer B interrupts until the throttle line: 1, or 2 if doubled.
 	dc		1
+
+throttle_lines: ; Timer B events a stage (display lines, or half lines if doubled).
+	dc		SPRITE_THROTTLE_DISPLAY_LINES
 
 ; ------------------------------------------------------------------------------
 	bss
@@ -2836,6 +3054,9 @@ display_screen_address:
 work_screen_address:
 	ds.l	1
 
+spare_screen_address: ; On display until the display screen's picture is shown.
+	ds.l	1
+
 display_window_address:
 	ds.l	1
 
@@ -2845,8 +3066,49 @@ display_background_position: ; The background line at the sprites' line 0, for e
 work_background_position:
 	ds		1
 
-game_list_scroll: ; The CRTC's scroll register when the game finished its sprite list.
+spare_background_position:
 	ds		1
+
+list_vbls: ; renderer_vbls when the game finished the list in each slot.
+	ds		LIST_SLOTS
+
+list_scrolls: ; The CRTC's scroll register then.
+	ds		LIST_SLOTS
+
+list_ready: ; The slot holds a finished list.
+	ds.b	LIST_SLOTS
+	even
+
+list_writing: ; The slot prepare_sprite_infos writes.
+	ds		1
+
+picture_list: ; The list of the current or last picture (process_sprite_infos).
+	ds.l	1
+
+picture_scroll: ; Its scroll register.
+	ds		1
+
+last_list_vbl: ; Its list's VBL.
+	ds		1
+
+picture_due: ; The VBL that shows it.
+	ds		1
+
+queued_due: ; The VBL that shows the held picture (show_held_picture).
+	ds		1
+
+game_waited: ; The game reached its VSYNC wait since the last VBL (render_idle).
+	ds.b	1
+
+renderer_waiting: ; The renderer waited for a list before the faster cadence's came.
+	ds.b	1
+
+list_waited: ; And it still waited when that list was there.
+	ds.b	1
+
+picture_spare: ; That was so before the current or last picture.
+	ds.b	1
+	even
 
 dsp_scroll_offset: ; Lines the display has moved since the work screen's last picture.
 	ds		1
@@ -2875,22 +3137,19 @@ drawn_list_vbl: ; renderer_vbls when that picture began.
 renderer_vbls: ; VBLs, for the timed redraw (the game's WAIT_VBL clears vbl_wait_counter).
 	ds		1
 
-show_due: ; renderer_vbls of the VBL that shows the next picture (finish_picture).
-	ds		1
-
 picture_wait: ; The picture cadence in VBLs, less 1.
 	ds		1
 
-early_pictures: ; Pictures in a row that were ready before show_due.
+early_pictures: ; Pictures in a row that were ready before their VBL.
 	ds		1
 
-flip_held: ; A drawn picture waits for show_due (shown by the VBL handler).
+flip_held: ; A drawn picture waits for queued_due (shown by the VBL handler).
 	ds.b	1
 
 renderer_lock: ; The game's VSYNC wait renders (render_idle): not the VBL.
 	ds.b	1
 
-flip_pending: ; flip_screen's address is not in the Videl yet (cleared by the VBL handler).
+flip_pending: ; show_picture's address is not in the Videl yet (cleared by the VBL handler).
 	ds.b	1
 
 runs_wait_vbl: ; clear_sprites_dsp put the restore runs off to the next frame.
@@ -2934,6 +3193,12 @@ emulated_sprite_infos1:
 emulated_sprite_infos2:
 	ds		1+512*4
 
+emulated_sprite_infos3:
+	ds		1+512*4
+
+emulated_sprite_infos4:
+	ds		1+512*4
+
 text_bitmaps:
 	ds.l	2*32 ; Text clear bitmap infos followed by text draw bitmap infos.
 
@@ -2943,8 +3208,14 @@ text_cover: ; Behind text_bitmaps: per text line, the cells this picture's sprit
 text_matrix:
 	ds.b	32*32
 
-text_infos: ; This picture's text work (prepare_text): up to two entries a cell.
-	ds.l	32*32*4*2+1 ; screen_adress, background_address, text_draw_address, text_clear_address
+text_restores: ; The cells this picture restores (prepare_text): one entry a cell.
+	ds.l	32*32*2+1 ; screen_address, background_address
+
+text_draws: ; The characters this picture draws (prepare_text): one entry a cell.
+	ds.l	32*32*2+1 ; screen_address, drawing code
+
+text_background_offset: ; From a work screen address to the background's.
+	ds.l	1
 
 ; What each screen shows of the text layer: the character of each cell (0:
 ; none), then for each text line the cells with a character and the cells the
@@ -2957,6 +3228,10 @@ text_state1:
 	ds.l	32*2
 
 text_state2:
+	ds.b	32*32
+	ds.l	32*2
+
+text_state3:
 	ds.b	32*32
 	ds.l	32*2
 
