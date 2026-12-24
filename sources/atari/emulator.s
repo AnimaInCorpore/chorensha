@@ -8,7 +8,11 @@
 
 	xdef game_heap_address
 	xdef vbl_wait_counter
-	xdef iocs_joystick_data
+	xdef keyboard_input
+	xdef joystick_input
+	xdef mouse_input
+	xdef game_failed
+	xdef failed_file_name
 	xdef saved_stack_address
 
 ; ------------------------------------------------------------------------------
@@ -76,103 +80,35 @@ vbl_handler:
 ; ------------------------------------------------------------------------------
 
 joypad_handler:
-	movem.l	d0/a0,-(sp)
-
-	lea		last_joypad_data,a0
+	movem.l	d0-d1,-(sp)
 
 	move	#$fffe,$ffff9202.w ; Select joypad input group 4.
 
-	move	$ffff9200.w,d0
+	move	$ffff9200.w,d1 ; Bit 1: button A.
+	move	$ffff9202.w,d0 ; Bits 8-11: up, down, left, right.
 
-	cmp		(a0),d0
-	beq		.button_a_unchanged
-	
-	btst	#1,d0
-	beq		.button_a_down
-	
-	bset	#5,iocs_joystick_data+3 ; Joystick button #2 up.	
+	lsr		#8,d0
+	or.b	#$f0,d0
 
-	bra		.button_a_unchanged
-	
-.button_a_down:
-	bclr	#5,iocs_joystick_data+3 ; Joystick button #2 down.	
+	btst	#1,d1
+	bne.s	.not_button_a
 
-.button_a_unchanged:
-	move	d0,(a0)+
+	bclr	#5,d0 ; Joystick button #2 down.
 
-	move	$ffff9202.w,d0
-
-	cmp		(a0),d0
-	beq		.direction_unchanged
-	
-	btst	#8,d0 ; Joypad up.
-	beq		.up
-	
-	bset	#0,iocs_joystick_data+3 ; Not joystick up.
-
-	bra		.not_up
-	
-.up:
-	bclr	#0,iocs_joystick_data+3 ; Joystick up.
-
-.not_up:
-	btst	#9,d0 ; Joypad down.
-	beq		.down
-	
-	bset	#1,iocs_joystick_data+3 ; Not joystick down.
-
-	bra		.not_down
-	
-.down:
-	bclr	#1,iocs_joystick_data+3 ; Joystick down.
-
-.not_down:
-	btst	#10,d0 ; Joypad left.
-	beq		.left
-	
-	bset	#2,iocs_joystick_data+3 ; Not joystick left.
-
-	bra		.not_left
-	
-.left:
-	bclr	#2,iocs_joystick_data+3 ; Joystick left.
-
-.not_left:
-	btst	#11,d0 ; Joypad right.
-	beq		.right
-	
-	bset	#3,iocs_joystick_data+3 ; Not joystick right.
-
-	bra		.not_right
-	
-.right:
-	bclr	#3,iocs_joystick_data+3 ; Joystick right.
-
-.not_right:
-.direction_unchanged:
-	move	d0,(a0)+
-
+.not_button_a:
 	move	#$fffd,$ffff9202.w ; Select joypad input group 3.
 
-	move	$ffff9200.w,d0
+	move	$ffff9200.w,d1 ; Bit 1: button B.
 
-	cmp		(a0),d0
-	beq		.button_b_unchanged
-	
-	btst	#1,d0
-	beq		.button_b_down
-	
-	bset	#6,iocs_joystick_data+3 ; Joystick button #1 up.	
+	btst	#1,d1
+	bne.s	.not_button_b
 
-	bra		.button_b_unchanged
-	
-.button_b_down:
-	bclr	#6,iocs_joystick_data+3 ; Joystick button #1 down.	
+	bclr	#6,d0 ; Joystick button #1 down.
 
-.button_b_unchanged:
-	move	d0,(a0)+
+.not_button_b:
+	move.b	d0,joypad_input
 
-	movem.l	(sp)+,d0/a0
+	movem.l	(sp)+,d0-d1
 
 	rts
 
@@ -187,6 +123,7 @@ timer_b_handler:
 ; ------------------------------------------------------------------------------
 
 LINE_F_OFFSET=2 ; 0 = 68000, 2 = 68030
+FILE_NAME_SIZE=64
 
 line_f_handler:
 	movem.l	d1-d2/a0-a2,-(sp)
@@ -220,13 +157,19 @@ line_f_handler:
 
 .not__srand:
 	cmp		#$ff06,d1 ; _INPOUT
-	bne		.not_inpout
+	beq		.leave_game ; The game waits for a key only when it gives up (OPEN_FILE), after a message that is not shown here.
+
+	cmp		#$ff4c,d1 ; _EXIT2
+	beq		.leave_game
+
+	cmp		#$ff09,d1 ; _PRINT
+	bne		.not_print
 
 	clr.l	d0
 
 	bra		.exit
 
-.not_inpout:
+.not_print:
 	cmp		#$ff20,d1 ; _SUPER
 	bne		.not_super
 
@@ -302,12 +245,44 @@ line_f_handler:
 	trap	#1
 	addq	#8,sp
 
+.file_opened:
+	lea		failed_file_name,a1
+	clr.b	(a1)
+
+	tst.l	d0
+	bpl		.exit
+
+	; Keep the name for the message if the game gives up now (main.s).
+
+	move.l	26+LINE_F_OFFSET+0(sp),a0
+	moveq	#FILE_NAME_SIZE-2,d1
+
+.copy_name:
+	move.b	(a0)+,(a1)+
+	dbeq	d1,.copy_name
+
+	clr.b	(a1)
+
 	bra		.exit
 
 .new_line:
 	dc.b	10,13,0,0
 
 .not_open:
+	cmp		#$ff3c,d1 ; _CREATE
+	bne		.not_create
+
+	move.l	26+LINE_F_OFFSET+0(sp),a0
+
+	clr		-(sp) ; A normal file.
+	pea		(a0)
+	move	#60,-(sp)
+	trap	#1
+	addq	#8,sp
+
+	bra		.file_opened
+
+.not_create:
 	cmp		#$ff3f,d1 ; _READ
 	bne		.not_read
 
@@ -408,6 +383,17 @@ line_f_handler:
 
 	rte
 
+	; Back to main.s, as the menu's EXIT does (sz2.s): it says what happened.
+
+.leave_game:
+	st		game_failed
+
+	move	#$2700,sr
+
+	move.l	saved_stack_address,sp
+
+	rts
+
 ; ------------------------------------------------------------------------------
 
 trap_2_handler:
@@ -485,8 +471,33 @@ trap_f_handler:
 	cmp.b	#$3b,d0 ; _JOYGET
 	bne		.no_joyget
 
-	move.l	iocs_joystick_data,d0
+	moveq	#-1,d0
+	and.b	keyboard_input,d0
+	and.b	joystick_input,d0
+	and.b	mouse_input,d0
+	and.b	joypad_input,d0
 
+	; Two devices may hold opposite directions, which one stick cannot:
+	; they cancel each other.
+
+	btst	#0,d0
+	bne.s	.vertical_ok
+
+	btst	#1,d0
+	bne.s	.vertical_ok
+
+	or.b	#%0011,d0
+
+.vertical_ok:
+	btst	#2,d0
+	bne.s	.horizontal_ok
+
+	btst	#3,d0
+	bne.s	.horizontal_ok
+
+	or.b	#%1100,d0
+
+.horizontal_ok:
 	rte
 
 .no_joyget:
@@ -705,11 +716,21 @@ trap_f_handler:
 	data
 ; ------------------------------------------------------------------------------
 
-last_joypad_data:
-	dc		-1,-1,-1
+; What each input device holds, in the bits of the X68000's joystick port: 0-3
+; up, down, left, right, 5 button #2, 6 button #1; 0 = pressed. _JOYGET
+; combines them.
 
-iocs_joystick_data:
-	dc.l	-1
+keyboard_input:
+	dc.b	-1
+
+joystick_input:
+	dc.b	-1
+
+mouse_input:
+	dc.b	-1
+
+joypad_input:
+	dc.b	-1
 
 vbl_wait_counter:
 	dc		0
@@ -723,6 +744,13 @@ saved_stack_address:
 
 game_heap_address:
 	ds.l	1
+
+failed_file_name: ; The file the game could not open, if that was its last one.
+	ds.b	FILE_NAME_SIZE
+
+game_failed: ; The game gave up (.leave_game).
+	ds.b	1
+	even
 
 ; ------------------------------------------------------------------------------
 	end

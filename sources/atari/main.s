@@ -34,12 +34,17 @@ start:
 	addq	#6,sp
 
 	move.l	d0,old_stack_address
+	move	sr,old_sr
 
 	lea		my_stack,sp
 
 	; Machine detection.
 
 	jsr		detect_machine
+
+	lea		no_falcon_text,a0
+	cmp		#3,machine_type ; _MCH: 3 = Falcon030, above it clones. -1 = none.
+	blt		stop_program
 
 	; Load DSP program.
 
@@ -55,6 +60,10 @@ start:
 	move	#108,-(sp)
 	trap	#14
 	add		#12,sp
+
+	lea		no_dsp_program_text,a0
+	tst.l	d0
+	bmi		stop_program
 
 	; DSP synchronization.
 
@@ -76,7 +85,30 @@ start:
 	; Initialize system and start emulator.
 
 	jsr		initialize_audio
+
+	lea		no_memory_text,a0
+	tst.l	d0
+	bmi		stop_program
+
 	jsr		initialize_graphics
+
+	tst.l	d0
+	beq.s	.graphics_ready
+
+	lea		no_memory_text,a0
+	addq.l	#1,d0
+	beq.s	.no_graphics
+
+	lea		no_background_text,a0
+
+.no_graphics:
+	move.l	a0,-(sp)
+	jsr		release_audio
+	move.l	(sp)+,a0
+
+	bra		stop_program
+
+.graphics_ready:
 	jsr		initialize_machine
 
 	jsr		start_emulator
@@ -85,6 +117,33 @@ start:
 	jsr		release_graphics
 	jsr		release_audio
 
+	move	old_sr,sr ; TOS needs its interrupts (release_machine masks them).
+
+	; Did the game give up (emulator.s)?
+
+	tst.b	game_failed
+	beq.s	exit_program
+
+	lea		game_out_of_memory_text,a0
+	tst.b	failed_file_name
+	beq.s	stop_program
+
+	lea		game_no_file_text,a0
+	bsr		print_text
+	lea		failed_file_name,a0
+
+	; Stop with a message: a0 = the text.
+
+stop_program:
+	bsr		print_text
+	lea		press_key_text,a0
+	bsr		print_text
+
+	move	#7,-(sp)
+	trap	#1
+	addq.l	#2,sp
+
+exit_program:
 	; User mode.
 
 	move.l	old_stack_address,-(sp)
@@ -94,6 +153,18 @@ start:
 
 	clr		-(sp)
 	trap	#1
+
+; ------------------------------------------------------------------------------
+
+; a0 = the text.
+
+print_text:
+	move.l	a0,-(sp)
+	move	#9,-(sp)
+	trap	#1
+	addq.l	#6,sp
+
+	rts
 
 ; ------------------------------------------------------------------------------
 
@@ -218,6 +289,13 @@ print_info_text:
 	addq.l	#6,sp
 
 .no_detection_info:
+	cmp.l	#30,machine_cpu
+	beq.s	.cpu_supported
+
+	lea		cpu_warning_text,a0
+	bsr		print_text
+
+.cpu_supported:
 	pea		press_space_text
 	move	#9,-(sp)
 	trap	#1
@@ -243,6 +321,40 @@ press_space_text:
 	dc.b	10,13
 	dc.b	'Press SPACE to start...',10,13
 	dc.b	0
+
+press_key_text:
+	dc.b	10,13
+	dc.b	10,13
+	dc.b	'Press a key to return to the desktop...',10,13
+	dc.b	0
+
+cpu_warning_text:
+	dc.b	10,13
+	dc.b	'The game needs an MC68030 and may crash on this CPU.',10,13
+	dc.b	0
+
+no_falcon_text:
+	dc.b	'Cho Ren Sha 68k needs a Falcon030.',0
+
+no_dsp_program_text:
+	dc.b	'Cho Ren Sha 68k cannot load DSPRITE.LOD.',10,13
+	dc.b	'It has to be in the same folder as SZ2.TOS.',0
+
+no_memory_text:
+	dc.b	10,13
+	dc.b	'There is not enough free ST-RAM: the game needs a Falcon030 with 14 MB.',0
+
+no_background_text:
+	dc.b	10,13
+	dc.b	'The game cannot open ETC_DAT\BACKGND.DAT.',0
+
+game_no_file_text:
+	dc.b	10,13
+	dc.b	'The game stopped, as it cannot open ',0
+
+game_out_of_memory_text:
+	dc.b	10,13
+	dc.b	'The game stopped, as it ran out of memory.',0
 
 detected_machine_text:
 	dc.b	'Detected machine: ',0
@@ -335,6 +447,9 @@ old_stack_address:
 
 	ds.l	1024
 my_stack:
+
+old_sr:
+	ds.w	1
 
 ; ------------------------------------------------------------------------------
 	end

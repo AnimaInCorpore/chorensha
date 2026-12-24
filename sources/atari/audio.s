@@ -13,6 +13,8 @@
 
 SAMPLES_BUFFER_SIZE=3*1024*1024 ; The effects (370 kB of 8-bit mono) as 16-bit stereo at 24585 Hz.
 
+; Returns d0.l = 0, or -1 if there is not enough memory.
+
 initialize_audio:
 	; Allocate the samples buffer (ST-RAM only, for the DMA).
 
@@ -22,12 +24,22 @@ initialize_audio:
 	trap	#1
 	addq.l	#8,sp
 
+	tst.l	d0
+	beq.s	.no_memory
+
 	move.l	d0,allocated_samples_buffer_address
 	move.l	d0,next_free_sample_address
 	add.l	#SAMPLES_BUFFER_SIZE,d0
 	move.l	d0,samples_buffer_end_address
 
 	jsr		music_init ; MCDRV, for the game's music (music.s).
+
+	moveq	#0,d0
+
+	rts
+
+.no_memory:
+	moveq	#-1,d0
 
 	rts
 

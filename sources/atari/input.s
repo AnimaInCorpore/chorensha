@@ -1,4 +1,3 @@
-
 	xdef ikbd_handler
 
 	xdef program_exit_request
@@ -8,250 +7,194 @@
 ; ------------------------------------------------------------------------------
 
 ; IKBD/MIDI interrupt routine (works only for the IKBD standard mode configuration).
+;
+; Each device has its own state (keyboard_input, joystick_input, mouse_input:
+; emulator.s), which _JOYGET combines: a device that moves does not release
+; what another one holds. The stick's fire button is an example, as the IKBD
+; reports it as the right mouse button.
 
 ikbd_handler:
+	movem.l	d0-d1/a0,-(sp)
+
+.next_byte:
+	btst	#0,$fffffc04.w ; A MIDI byte: nobody wants it, but it holds the
+	beq.s	.no_midi_byte ; interrupt line until it is read.
+
+	tst.b	$fffffc06.w
+
+.no_midi_byte:
 	btst	#0,$fffffc00.w
-	bne		.process_ikbd_data
+	beq.s	.no_ikbd_byte
+
+	move.b	$fffffc02.w,d0
+	move.l	processing_routine,a0
+	jsr		(a0)
+
+.no_ikbd_byte:
+	; Both ACIAs share one line, and the MFP interrupts only when it falls:
+	; go on while it is low, or a byte that came meanwhile stays unread and
+	; no other interrupt comes.
+
+	btst	#4,$fffffa01.w
+	beq.s	.next_byte
+
+	movem.l	(sp)+,d0-d1/a0
 
 	rte
 
-.process_ikbd_data:
-	move.l	d0,-(sp)
+; ------------------------------------------------------------------------------
 
-	move.b	$fffffc02.w,d0
+; The routines for the next IKBD byte: d0.b = the byte. They may change
+; d0-d1/a0.
 
-	move.l	.processing_routine,-(sp)
-
-	rts
-
-.process_key_code:
+process_key_code:
 	cmp.b	#$f6,d0 ; Key?
-	bhs		.check_joystick
+	bhs.s	process_packet_header
 
 	cmp.b	#$01+$80,d0 ; "ESC" released?
-	bne		.no_exit_request
+	bne.s	.no_exit_request
 
 	move	#-1,program_exit_request
 
-	move.l	(sp)+,d0
-
-	rte
+	rts
 
 .no_exit_request:
 	; Joystick emulation.
 
-	cmp.b	#$2a,d0 ; "Left SHIFT" pressed?
-	bne		.skip_left_shift1
+	moveq	#$7f,d1
+	and.b	d0,d1
+	lea		key_table,a0
 
-	bclr	#6,iocs_joystick_data+3 ; Joystick button #1 down.
+.find_key:
+	tst.b	(a0)
+	beq.s	.done ; Not a key of the game.
 
-	move.l	(sp)+,d0
+	cmp.b	(a0),d1
+	beq.s	.key_found
 
-	rte
+	addq.l	#4,a0
 
-.skip_left_shift1:
-	cmp.b	#$2a+$80,d0 ; "Left SHIFT" released?
-	bne		.skip_left_shift2
+	bra.s	.find_key
 
-	bset	#6,iocs_joystick_data+3 ; Joystick button #1 up.
+.key_found:
+	move.b	1(a0),d1 ; What the key presses.
+	tst.b	d0
+	bmi.s	.key_released
 
-	move.l	(sp)+,d0
+	not.b	d1
+	and.b	d1,keyboard_input
 
-	rte
+	move.b	2(a0),d1 ; What it releases: the opposite direction.
 
-.skip_left_shift2:
-	cmp.b	#$1d,d0 ; "CONTROL" pressed?
-	bne		.skip_control1
+.key_released:
+	or.b	d1,keyboard_input
 
-	bclr	#5,iocs_joystick_data+3 ; Joystick button #2 down.
+.done:
+	rts
 
-	move.l	(sp)+,d0
+; ------------------------------------------------------------------------------
 
-	rte
-
-.skip_control1:
-	cmp.b	#$1d+$80,d0 ; "CONTROL" released?
-	bne		.skip_control2
-
-	bset	#5,iocs_joystick_data+3 ; Joystick button #2 up.
-
-	move.l	(sp)+,d0
-
-	rte
-
-.skip_control2:
-	cmp.b	#$4b,d0 ; "Left arrow" pressed?
-	bne		.skip_left_arrow1
-
-	bclr	#2,iocs_joystick_data+3 ; Joystick left.
-	bset	#3,iocs_joystick_data+3 ; Not joystick right.
-
-	move.l	(sp)+,d0
-
-	rte
-
-.skip_left_arrow1:
-	cmp.b	#$4b+$80,d0 ; "Left arrow" released?
-	bne		.skip_left_arrow2
-
-	bset	#2,iocs_joystick_data+3 ; Not joystick left.
-
-	move.l	(sp)+,d0
-
-	rte
-
-.skip_left_arrow2:
-	cmp.b	#$4d,d0 ; "Right arrow" pressed?
-	bne		.skip_right_arrow1
-
-	bclr	#3,iocs_joystick_data+3 ; Joystick right.
-	bset	#2,iocs_joystick_data+3 ; Not joystick left.
-
-	move.l	(sp)+,d0
-
-	rte
-
-.skip_right_arrow1:
-	cmp.b	#$4d+$80,d0 ; "Right arrow" released?
-	bne		.skip_right_arrow2
-
-	bset	#3,iocs_joystick_data+3 ; Not joystick right.
-
-	move.l	(sp)+,d0
-
-	rte
-
-.skip_right_arrow2:
-	cmp.b	#$48,d0 ; "Up arrow" pressed?
-	bne		.skip_up_arrow1
-
-	bclr	#0,iocs_joystick_data+3 ; Joystick up.
-	bset	#1,iocs_joystick_data+3 ; Not joystick down.
-
-	move.l	(sp)+,d0
-
-	rte
-
-.skip_up_arrow1:
-	cmp.b	#$48+$80,d0 ; "Up arrow" released?
-	bne		.skip_up_arrow2
-
-	bset	#0,iocs_joystick_data+3 ; Not joystick up.
-
-	move.l	(sp)+,d0
-
-	rte
-
-.skip_up_arrow2:
-	cmp.b	#$50,d0 ; "Down arrow" pressed?
-	bne		.skip_down_arrow1
-
-	bclr	#1,iocs_joystick_data+3 ; Joystick down.
-	bset	#0,iocs_joystick_data+3 ; Not joystick up.
-
-	move.l	(sp)+,d0
-
-	rte
-
-.skip_down_arrow1:
-	cmp.b	#$50+$80,d0 ; "Down arrow" released?
-	bne		.skip_down_arrow2
-
-	bset	#1,iocs_joystick_data+3 ; Not joystick down.
-
-	move.l	(sp)+,d0
-
-	rte
-
-.skip_down_arrow2:
-	cmp.b	#$39,d0 ; "SPACE" pressed?
-	bne		.skip_space1
-
-	move.l	(sp)+,d0
-
-	rte
-
-.skip_space1:
-	cmp.b	#$39+$80,d0 ; "SPACE" released?
-	bne		.skip_space2
-
-	move.l	(sp)+,d0
-
-	rte
-
-.skip_space2:
-	move.l	(sp)+,d0
-
-	rte
-
-.check_joystick:
+process_packet_header:
 	cmp.b	#$fe,d0 ; Joystick?
-	blo		.check_mouse
+	bhs.s	.joystick
 
+	cmp.b	#$f8,d0
+	blo.s	.other_packet
+
+	cmp.b	#$fc,d0 ; Mouse?
+	blo.s	.mouse
+
+	; A packet the game has not asked for (status, absolute mouse, time of
+	; day, joystick report): skip its bytes.
+
+.other_packet:
+	moveq	#0,d1
+	move.b	d0,d1
+	lea		packet_lengths-$f6,a0
+	move.b	(a0,d1.w),packet_bytes_left
+
+	move.l	#skip_packet_byte,processing_routine
+
+	rts
+
+.joystick:
 	; d0.b = %1111111n (n = joystick number).
 
-	move.l	#.process_joystick_data,.processing_routine
+	move.l	#process_joystick_data,processing_routine
 
-	move.l	(sp)+,d0
+	rts
 
-	rte
-
-.process_joystick_data:
-	; d0.b = %t000dddd (t = trigger, d = directions).
-
-	and.b	#$f,d0
-	not.b	d0
-	move.b	d0,iocs_joystick_data+3
-	
-	move.l	#.process_key_code,.processing_routine
-	
-	move.l	(sp)+,d0
-
-	rte
-
-.check_mouse:
-	cmp.b	#$f8,d0 ; Mouse?
-	blo		.unsupported_code
-
+.mouse:
 	; d0.b = %111110lr (l = left button, r = right button).
 
-	bset	#5,iocs_joystick_data+3 ; Joystick button #2 up.
+	moveq	#-1,d1
 
 	btst	#0,d0
-	beq		.not_button_down
+	beq.s	.not_right_button
 
-	bclr	#5,iocs_joystick_data+3 ; Joystick button #2 down.
+	bclr	#5,d1 ; Joystick button #2 down.
 
-.not_button_down:
-	move.l	#.process_mouse_delta_x,.processing_routine
+.not_right_button:
+	btst	#1,d0
+	beq.s	.not_left_button
 
-	move.l	(sp)+,d0
+	bclr	#6,d1 ; Joystick button #1 down.
 
-	rte
+.not_left_button:
+	move.b	d1,mouse_input
 
-.process_mouse_delta_x:
-	; d0.b = x.
+	move.b	#2,packet_bytes_left ; The movement.
+	move.l	#skip_packet_byte,processing_routine
 
-	move.l	#.process_mouse_delta_y,.processing_routine
+	rts
 
-	move.l	(sp)+,d0
+; ------------------------------------------------------------------------------
 
-	rte
+process_joystick_data:
+	; d0.b = %t000dddd (t = trigger, d = directions).
 
-.process_mouse_delta_y:
-	; d0.b = y.
+	not.b	d0
+	or.b	#$f0,d0
+	move.b	d0,joystick_input
 
-	move.l	#.process_key_code,.processing_routine
+	move.l	#process_key_code,processing_routine
 
-	move.l	(sp)+,d0
+	rts
 
-	rte
+; ------------------------------------------------------------------------------
 
-.unsupported_code:
-	illegal
+skip_packet_byte:
+	subq.b	#1,packet_bytes_left
+	bne.s	.more
 
-.processing_routine:
-	dc.l	.process_key_code
+	move.l	#process_key_code,processing_routine
+
+.more:
+	rts
+
+; ------------------------------------------------------------------------------
+	data
+; ------------------------------------------------------------------------------
+
+processing_routine:
+	dc.l	process_key_code
+
+; Scan code, the bits of the X68000's joystick port the key presses, those it
+; releases, 0.
+
+key_table:
+	dc.b	$2a,%01000000,0,0 ; "Left SHIFT": button #1.
+	dc.b	$1d,%00100000,0,0 ; "CONTROL": button #2.
+	dc.b	$4b,%00000100,%00001000,0 ; "Left arrow".
+	dc.b	$4d,%00001000,%00000100,0 ; "Right arrow".
+	dc.b	$48,%00000001,%00000010,0 ; "Up arrow".
+	dc.b	$50,%00000010,%00000001,0 ; "Down arrow".
+	dc.b	0
+
+packet_lengths: ; The bytes that follow the headers $f6 to $fd (the mouse packets are not looked up).
+	dc.b	7,5,2,2,2,2,6,2
+
+	even
 
 ; ------------------------------------------------------------------------------
 	bss
@@ -260,7 +203,10 @@ ikbd_handler:
 program_exit_request:
 	ds		1
 
+packet_bytes_left:
+	ds.b	1
+	even
+
 ; ------------------------------------------------------------------------------
 	end
 ; ------------------------------------------------------------------------------
-

@@ -136,6 +136,7 @@ initialize_machine:
 	move.b	$fffffa09.w,old_fa09
 	move.b	$fffffa13.w,old_fa13
 	move.b	$fffffa15.w,old_fa15
+	move.b	$fffffa17.w,old_fa17
 	move.b	$fffffa1b.w,old_fa1b
 	move.b	$fffffa21.w,old_fa21
 
@@ -264,6 +265,7 @@ release_machine:
 	move.b	old_fa09,$fffffa09.w
 	move.b	old_fa13,$fffffa13.w
 	move.b	old_fa15,$fffffa15.w
+	move.b	old_fa17,$fffffa17.w
 	move.b	old_fa1b,$fffffa1b.w
 	move.b	old_fa21,$fffffa21.w
 
@@ -444,6 +446,8 @@ old_fa09:
 old_fa13:
 	ds.b	1
 old_fa15:
+	ds.b	1
+old_fa17:
 	ds.b	1
 old_fa1b:
 	ds.b	1

@@ -40,6 +40,9 @@ MASK_HASH_SIZE=4096 ; Hash table for finding equal sprite masks.
 	text
 ; ------------------------------------------------------------------------------
 
+; Returns d0.l = 0, -1 if there is not enough memory, or -2 if the background
+; is missing (nothing stays allocated then).
+
 initialize_graphics:
 	bsr		build_cell_span
 
@@ -60,6 +63,9 @@ initialize_graphics:
 	move	#68,-(sp)
 	trap	#1
 	addq.l	#8,sp
+
+	tst.l	d0
+	beq		.no_memory
 
 	move.l	d0,allocated_screen_address
 
@@ -89,6 +95,9 @@ initialize_graphics:
 	move	#61,-(sp)
 	trap	#1
 	addq.l	#8,sp
+
+	tst.l	d0
+	bmi		.no_background
 
 	move	d0,d7
 
@@ -251,6 +260,20 @@ initialize_graphics:
 
 	addq	#1,d0
 	bne		.color_translation_loop
+
+	moveq	#0,d0
+
+	rts
+
+.no_background:
+	bsr		release_graphics
+
+	moveq	#-2,d0
+
+	rts
+
+.no_memory:
+	moveq	#-1,d0
 
 	rts
 
