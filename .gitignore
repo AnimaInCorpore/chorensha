@@ -7,3 +7,6 @@
 /binaries/atari/*.o
 /binaries/atari/*.lod
 /binaries/atari/*.tos
+
+# Written by Hatari on every run.
+/binaries/hatari.log
