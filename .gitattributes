@@ -1,0 +1,2 @@
+# The shells of Linux, macOS and Cygwin do not take CRLF.
+*.sh text eol=lf

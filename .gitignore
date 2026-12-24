@@ -2,11 +2,13 @@
 # friends); these are produced by building the Atari target and re-dirty the
 # tree after every build.
 /binaries/*.o
+/binaries/sz2.x
 /binaries/dsprite.cld
 /binaries/dsprite.lst
 /binaries/atari/*.o
 /binaries/atari/*.lod
 /binaries/atari/*.tos
+/binaries/x68000/CH68_101_B/SZ2.X
 
 # Written by Hatari on every run.
 /binaries/hatari.log
