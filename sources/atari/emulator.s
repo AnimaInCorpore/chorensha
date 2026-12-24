@@ -11,6 +11,7 @@
 	xdef keyboard_input
 	xdef joystick_input
 	xdef mouse_input
+	xdef keyboard_pause
 	xdef game_failed
 	xdef failed_file_name
 	xdef saved_stack_address
@@ -84,7 +85,7 @@ joypad_handler:
 
 	move	#$fffe,$ffff9202.w ; Select joypad input group 4.
 
-	move	$ffff9200.w,d1 ; Bit 1: button A.
+	move	$ffff9200.w,d1 ; Bit 0: Pause, bit 1: button A.
 	move	$ffff9202.w,d0 ; Bits 8-11: up, down, left, right.
 
 	lsr		#8,d0
@@ -96,6 +97,9 @@ joypad_handler:
 	bclr	#5,d0 ; Joystick button #2 down.
 
 .not_button_a:
+	btst	#0,d1
+	seq		joypad_pause
+
 	move	#$fffd,$ffff9202.w ; Select joypad input group 3.
 
 	move	$ffff9200.w,d1 ; Bit 1: button B.
@@ -405,8 +409,19 @@ trap_f_handler:
 	cmp.b	#$4,d0 ; _BITSNS
 	bne		.no_bitsns
 
+	; d1 = key group. The game pauses with ESC, group 0, bit 1: here "P" and
+	; the Jaguar pad's Pause stand for it. No other key is ever down.
+
 	clr.l	d0
 
+	tst.b	d1
+	bne.s	.no_pause
+
+	move.b	keyboard_pause,d0
+	or.b	joypad_pause,d0
+	and.b	#%10,d0
+
+.no_pause:
 	rte
 
 .no_bitsns:
@@ -735,6 +750,12 @@ mouse_input:
 
 joypad_input:
 	dc.b	-1
+
+keyboard_pause: ; Pause keys: $ff = pressed, 0 = not.
+	dc.b	0
+
+joypad_pause:
+	dc.b	0
 
 vbl_wait_counter:
 	dc		0

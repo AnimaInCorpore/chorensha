@@ -59,10 +59,20 @@ process_key_code:
 	rts
 
 .no_exit_request:
-	; Joystick emulation.
-
 	moveq	#$7f,d1
 	and.b	d0,d1
+
+	cmp.b	#$19,d1 ; "P"?
+	bne.s	.not_pause
+
+	tst.b	d0
+	spl		keyboard_pause ; Pressed: $ff, released: 0.
+
+	rts
+
+.not_pause:
+	; Joystick emulation.
+
 	lea		key_table,a0
 
 .find_key:

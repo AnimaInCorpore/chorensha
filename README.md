@@ -59,10 +59,10 @@ If the game cannot run (another machine, too little memory, a missing file), it 
 
 | Input | |
 |---|---|
-| Keyboard | cursor keys move, Left Shift button 1, Control button 2 |
+| Keyboard | cursor keys move, Left Shift button 1, Control button 2, P pauses |
 | Joystick | joystick port 1 moves, its fire button is button 2 |
 | Mouse | left button 1, right button 2 |
-| Jaguar pad | in the enhanced joystick port A: D-pad moves, B button 1, A button 2 |
+| Jaguar pad | in the enhanced joystick port A: D-pad moves, B button 1, A button 2, Pause pauses |
 
 ## How it works
 
