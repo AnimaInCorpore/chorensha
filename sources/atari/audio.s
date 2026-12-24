@@ -72,6 +72,11 @@ send_music_tables:
 ; as 16-bit stereo at 24585 Hz, the rate the DSP mixes at, and points the
 ; entry there. Each output frame lies between two input samples a and b and
 ; takes a + (b - a) * q / 4, q being its position rounded down to quarters.
+;
+; A step is a little more than half an interval, so an interval holds one or two
+; frames, and the first one starts before a step's length: it is at quarter 0, 1
+; or 2, and the second one, a step on, at quarter 2 or 3.
+;
 ; Four silent frames end each sample, so that the DSP's last received word
 ; is zero.
 ;
@@ -79,13 +84,12 @@ send_music_tables:
 PCM_STEP=33367 ; 12517 / 24585 in 16.16.
 
 convert_pcm_sample:
-	movem.l	d0-d7/a1-a3,-(sp)
+	movem.l	d0-d7/a1-a2,-(sp)
 
 	move.l	6(a0),a1
 	move.l	2(a0),d7
 	move.l	next_free_sample_address,a2
 	move.l	a2,d6
-	lea		pcm_quarters,a3
 
 	move.l	d7,d0 ; At most two frames (8 bytes) an input sample.
 	lsl.l	#3,d0
@@ -98,34 +102,68 @@ convert_pcm_sample:
 	bmi		.end
 
 	moveq	#0,d0 ; Position within the interval (16-bit fraction).
+	move	#PCM_STEP,d1
+
+	move.b	(a1)+,d2 ; a.
+	ext		d2
 
 .interval:
-	move.b	(a1)+,d2
-	ext		d2
-	move.b	(a1),d3
-	ext		d3
+	move.b	(a1)+,d5 ; b, the next interval's a.
+	ext		d5
+	move	d5,d3
 	sub		d2,d3
-	asl		#8,d2
-	asl		#6,d3
-	move	d2,(a3) ; Left and right of the four quarters.
-	move	d2,2(a3)
-	add		d3,d2
-	move	d2,4(a3)
-	move	d2,6(a3)
-	add		d3,d2
-	move	d2,8(a3)
-	move	d2,10(a3)
-	add		d3,d2
-	move	d2,12(a3)
-	move	d2,14(a3)
+	lsl		#8,d2
+	lsl		#6,d3 ; A quarter of the way from a to b.
 
-.frame:
 	move	d0,d4
-	rol		#2,d4
-	and		#3,d4
-	move.l	(a3,d4.w*4),(a2)+
-	add		#PCM_STEP,d0
-	bcc.s	.frame
+	add		d1,d0
+	bcs.s	.one_frame ; The next frame lies in the next interval.
+
+	cmp		#$4000,d4
+	bcc.s	.quarter1
+
+	move	d2,(a2)+ ; Left and right.
+	move	d2,(a2)+
+
+	bra.s	.second_frame
+
+.quarter1:
+	add		d3,d2
+	move	d2,(a2)+
+	move	d2,(a2)+
+	sub		d3,d2
+
+.second_frame:
+	add		d3,d2
+	add		d3,d2
+
+	cmp		#$c000,d0
+	bcs.s	.quarter2
+
+	add		d3,d2
+
+.quarter2:
+	move	d2,(a2)+
+	move	d2,(a2)+
+
+	add		d1,d0
+	move	d5,d2
+
+	dbf		d7,.interval
+
+	bra.s	.end
+
+.one_frame:
+	add		d3,d2
+	tst		d4
+	bpl.s	.store
+
+	add		d3,d2 ; Quarter 2.
+
+.store:
+	move	d2,(a2)+
+	move	d2,(a2)+
+	move	d5,d2
 
 	dbf		d7,.interval
 
@@ -140,14 +178,14 @@ convert_pcm_sample:
 	sub.l	d6,a2
 	move.l	a2,2(a0)
 
-	movem.l	(sp)+,d0-d7/a1-a3
+	movem.l	(sp)+,d0-d7/a1-a2
 
 	rts
 
 .no_room:
 	clr.l	2(a0) ; Silent.
 
-	movem.l	(sp)+,d0-d7/a1-a3
+	movem.l	(sp)+,d0-d7/a1-a2
 
 	rts
 
@@ -182,9 +220,6 @@ next_free_sample_address:
 
 samples_buffer_end_address:
 	ds.l	1
-
-pcm_quarters:
-	ds.l	4
 
 ; ------------------------------------------------------------------------------
 	end

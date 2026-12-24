@@ -316,79 +316,37 @@ release_graphics:
 ;
 ; A transparent gap followed by a single pixel is drawn with a displacement,
 ; "move.w rx,d16(a6)", without moving a6.
+;
+; The pixels come from sprite_matrix (see pixel_pairs), the colours to load from
+; palette_load. All registers but a0 are used.
 
 convert_sprite_to_drawing_code:
-	movem.l	d0-a6,-(sp)
-
 	move.l	free_compiled_objects_address,a2
 
 	tst.b	compiling_characters ; Characters have no palette of their own.
-	bne		.drawing_entry
-
-	; The registers of the colours the sprite uses: lowest in d2, highest in d3.
-
-	lea		sprite_colors_count+2,a3 ; Colour 1.
-	moveq	#14,d2
-	moveq	#-1,d3
-	moveq	#1,d0 ; Colour.
-
-.colors_loop:
-	tst		(a3)+
-	beq.s	.color_not_used
-
-	move	d0,d1
-	subq	#2,d1 ; Colour 3 and up: d1, ...
-	bpl.s	.register
-
-	moveq	#0,d1 ; Colours 1 and 2: d0.
-
-.register:
-	cmp		d1,d2
-	ble.s	.not_lowest
-
-	move	d1,d2
-
-.not_lowest:
-	cmp		d1,d3
-	bge.s	.color_not_used
-
-	move	d1,d3
-
-.color_not_used:
-	addq	#1,d0
-	cmp		#16,d0
-	bne.s	.colors_loop
+	bne.s	.drawing_entry
 
 	; Partial entry.
 
 	move.l	a2,64(a0)
 
-	tst		d3
-	bmi.s	.no_colors
+	move.l	palette_load,d1
+	beq.s	.no_colors
 
 	move.l	#$2a6e0004,(a2)+ ; "move.l 4(a6),a5".
 
-	moveq	#-1,d1 ; Registers d2 to d3 (bit 0 = d0).
-	addq	#1,d3
-	lsl.l	d3,d1
-	not.l	d1
-	moveq	#-1,d0
-	lsl.l	d2,d0
-	and		d0,d1
-
-	tst		d2
+	tst		d1
 	bne.s	.displaced_movem
 
 	move	#$4cd5,(a2)+ ; "movem.l (a5),rx-ry".
+	swap	d1
 	move	d1,(a2)+
 
 	bra.s	.no_colors
 
 .displaced_movem:
 	move	#$4ced,(a2)+ ; "movem.l x(a5),rx-ry".
-	move	d1,(a2)+
-	lsl		#2,d2
-	move	d2,(a2)+ ; "x".
+	move.l	d1,(a2)+ ; The registers, then "x".
 
 .no_colors:
 	move	#$6008,(a2)+ ; "bra.s" to the drawing entry, over the full one.
@@ -403,37 +361,138 @@ convert_sprite_to_drawing_code:
 
 	move	#$2c56,(a2)+ ; "move.l (a6),a6".
 
-	; Pixels.
+	; Pixels. There are two loops: .run_pixel right behind a pixel that was
+	; drawn with "(a6)+", .gap_pixel behind a gap (d0 bytes from a6 to the
+	; next pixel; 0 in the first loop). Both and what they use most fit
+	; into the instruction cache.
+	;
+	; d1 is the opcode "move.w rx,(a6)+" of the pixel, d2 the same as
+	; "move.l": the matrix has the low byte. d3 is the last opcode if a
+	; pixel of the same colour may still turn it into the "move.l", d4 is
+	; set while d0 is swapped (colour 2 in its low word).
 
 	lea		sprite_matrix,a1
 
-	clr		d0 ; Gap offset.
-	clr		d1
-	clr		d4 ; d0 swapped (colour 2 in its low word).
+	moveq	#0,d0
+	move	#$3c00,d1
+	move	#$2c00,d2
+	moveq	#0,d3
+	moveq	#0,d4
 
-	move	#16-1,d7
+	moveq	#16-1,d7
+	moveq	#16-1,d6
 
-.lines_loop:
-	move	#16-1,d6
+	tst.b	(a1)
+	bne.s	.run_pixel ; No gap in front of the first pixel.
 
-.pixels_loop:
+	; A line starts with a gap: four transparent pixels at a time.
+
+.skip_four:
+	tst.l	(a1)
+	bne.s	.gap_pixel
+
+	addq.l	#4,a1
+	addq	#4*2,d0
+	subq	#4,d6
+	bpl.s	.skip_four
+
+	bra.s	.line_end
+
+.gap_pixel:
 	move.b	(a1)+,d1
-	bne		.process_pixel
+	bne.s	.gap_end
 
 	addq	#2,d0
 
-	bra		.next_pixel
+.gap_next:
+	dbf		d6,.gap_pixel
 
-.process_pixel:
-	move	d1,d3
-	subq	#2,d3 ; Register.
-	bgt.s	.no_swap
+.line_end:
+	add		#(256*2-16)*2,d0
+	moveq	#16-1,d6
 
-	; Colour 1 or 2: d0, with the colour in its low word.
+	dbf		d7,.skip_four
 
+	bra		.pixels_done
+
+.pair:
+	move.b	d1,d2
+	move	d2,-2(a2) ; The last opcode as "move.l rx,(a6)+".
 	moveq	#0,d3
-	moveq	#0,d5
-	cmp		#2,d1
+
+	dbf		d6,.run_pixel
+
+	bra.s	.line_end
+
+.run_pixel:
+	move.b	(a1)+,d1
+	bpl.s	.run_other
+
+	cmp		d3,d1
+	beq.s	.pair
+
+.draw_pixel:
+	move	d1,(a2)+
+	move	d1,d3
+
+	dbf		d6,.run_pixel
+
+	bra.s	.line_end
+
+.run_other:
+	bne.s	.rare_color
+
+	moveq	#2,d0 ; A gap begins.
+
+	dbf		d6,.gap_pixel
+
+	bra.s	.line_end
+
+.gap_end:
+	bpl.s	.rare_color
+
+	; After a gap: a single pixel is drawn with a displacement.
+
+.after_gap:
+	tst		d6
+	beq.s	.displaced_pixel ; The last pixel of the line.
+
+	tst.b	(a1)
+	beq.s	.displaced_pixel
+
+	cmp		#8,d0
+	ble.s	.quick_add
+
+	move	#$4dee,(a2)+ ; "lea x(a6),a6".
+	move	d0,(a2)+ ; "x".
+	moveq	#0,d0
+
+	bra.s	.draw_pixel
+
+.quick_add:
+	and		#$7,d0
+	lsl		#8,d0
+	add		d0,d0
+	add		#$508e,d0 ; "addq.l #x,a6".
+	move	d0,(a2)+
+	moveq	#0,d0
+
+	bra.s	.draw_pixel
+
+.displaced_pixel:
+	move	d1,d5
+	add		#$3d40-$3cc0,d5 ; "move.w rx,x(a6)".
+	move	d5,(a2)+
+	move	d0,(a2)+ ; "x".
+	addq	#2,d0
+
+	bra.s	.gap_next
+
+	; Colour 1 or 2: d0, with the colour in its low word. It makes no pairs,
+	; as d0 holds two colours: no other pixel has its opcode.
+
+.rare_color:
+	cmp.b	#2,d1
 	seq		d5
 	cmp.b	d4,d5
 	beq.s	.no_swap
@@ -442,68 +501,14 @@ convert_sprite_to_drawing_code:
 	move.b	d5,d4
 
 .no_swap:
+	move.b	#$c0,d1 ; "move.w d0,(a6)+".
+
 	tst		d0
-	beq		.draw_pixel
+	beq.s	.draw_pixel
 
-	; After a gap: a single pixel is drawn with a displacement.
+	bra.s	.after_gap
 
-	tst		d6
-	beq.s	.displaced_pixel ; The last pixel of the line.
-
-	tst.b	(a1)
-	bne.s	.move_screen_address ; Not a single pixel.
-
-.displaced_pixel:
-	move	d3,d2
-	add		#$3d40,d2 ; "move.w rx,x(a6)".
-	move	d2,(a2)+
-	move	d0,(a2)+ ; "x".
-	addq	#2,d0
-
-	bra.s	.next_pixel
-
-.move_screen_address:
-	cmp		#8,d0
-	ble		.quick_add
-
-	move	#$4dee,(a2)+ ; "lea x(a6),a6".
-	move	d0,(a2)+ ; "x".
-
-	bra		.draw_pixel_offset_done
-
-.quick_add:
-	and		#$7,d0
-	lsl		#8,d0
-	add		d0,d0
-	add		#$508e,d0 ; "addq.l #x,a6".
-	move	d0,(a2)+
-
-.draw_pixel_offset_done:
-	clr		d0
-
-.draw_pixel:
-	move	d3,d2
-	add		#$3cc0,d2 ; "move.w rx,(a6)+".
-
-	tst		d3
-	beq.s	.set_draw_color_command ; d0 holds two colours.
-
-	cmp		-2(a2),d2 ; Is the last opcode also "move.w rx,(a6)+"?
-	bne		.set_draw_color_command
-
-	sub		#$1000,d2 ; Convert the current opcode to "move.l rx,(a6)+".
-	subq.l	#2,a2
-
-.set_draw_color_command:
-	move	d2,(a2)+
-
-.next_pixel:
-	dbf		d6,.pixels_loop
-
-	add		#(256*2-16)*2,d0
-
-	dbf		d7,.lines_loop
-
+.pixels_done:
 	tst.b	d4
 	beq.s	.not_swapped
 
@@ -513,75 +518,6 @@ convert_sprite_to_drawing_code:
 	move	#$4e75,(a2)+ ; "rts".
 
 	move.l	a2,free_compiled_objects_address
-
-	movem.l	(sp)+,d0-a6
-
-	rts
-
-; ------------------------------------------------------------------------------
-;
-; a0.l = compiled sprites struct address.
-
-convert_sprite_to_restore_data:
-	movem.l	d0-a6,-(sp)
-
-	move.l	free_compiled_objects_address,a2
-	move.l	a2,(a0)
-	
-	lea		sprite_matrix,a1
-	
-	clr		d0 ; Pixel offset.
-	clr		d1 ; Jump offset.
-	
-	move	#16-1,d7
-
-.lines_loop:
-	move	#16-1,d6
-	
-.pixels_loop:
-	tst.b	(a1)+
-	beq		.no_pixel
-	
-	tst		d1
-	bne		.skip_pixel_offset
-	
-	move	d0,(a2)+
-	clr		d0
-
-.skip_pixel_offset:
-	subq	#2,d1
-
-	bra		.next_pixel
-	
-.no_pixel:
-	tst		d1
-	beq		.skip_jump_offset
-	
-	move	d1,(a2)+
-	clr		d1
-
-.skip_jump_offset:
-	addq	#2,d0
-
-.next_pixel:
-	dbf		d6,.pixels_loop
-	
-	tst		d1
-	beq		.skip_jump_offset2
-	
-	move	d1,(a2)+
-	clr		d1
-
-.skip_jump_offset2:
-	add		#(512-16)*2,d0
-
-	dbf		d7,.lines_loop
-
-	move	#-1,(a2)+
-	
-	move.l	a2,free_compiled_objects_address
-	
-	movem.l	(sp)+,d0-a6
 
 	rts
 
@@ -744,76 +680,92 @@ send_sprite_masks:
 compile_sprite:
 	movem.l	d0-a6,-(sp)
 
-	; Create sprite matrix and count colors.
+	; Create the sprite matrix, and collect the colours in d5 (bit = colour).
 
 	move.l	(sp),a0
 	lea		sprite_matrix,a1
-	lea		sprite_colors_count+16*2,a2
-	clr.l	-(a2)
-	clr.l	-(a2)
-	clr.l	-(a2)
-	clr.l	-(a2)
-	clr.l	-(a2)
-	clr.l	-(a2)
-	clr.l	-(a2)
-	clr.l	-(a2)
+	lea		pixel_pairs,a2
+	lea		color_pairs,a3
+	moveq	#0,d2
+	moveq	#0,d5
 
-	move	#16-1,d7
+	moveq	#16-1,d7
 
 .lines_loop1:
-	move.l	(a0)+,d1
-	bfextu	d1{0:4},d2
-	addq	#1,(a2,d2.w*2)
-	move.b	d2,(a1)+
-	bfextu	d1{4:4},d2
-	addq	#1,(a2,d2.w*2)
-	move.b	d2,(a1)+
-	bfextu	d1{8:4},d2
-	addq	#1,(a2,d2.w*2)
-	move.b	d2,(a1)+
-	bfextu	d1{12:4},d2
-	addq	#1,(a2,d2.w*2)
-	move.b	d2,(a1)+
-	bfextu	d1{16:4},d2
-	addq	#1,(a2,d2.w*2)
-	move.b	d2,(a1)+
-	bfextu	d1{20:4},d2
-	addq	#1,(a2,d2.w*2)
-	move.b	d2,(a1)+
-	bfextu	d1{24:4},d2
-	addq	#1,(a2,d2.w*2)
-	move.b	d2,(a1)+
-	bfextu	d1{28:4},d2
-	addq	#1,(a2,d2.w*2)
-	move.b	d2,(a1)+
+	rept 4
 
-	move.l	16*4-4(a0),d1
-	bfextu	d1{0:4},d2
-	addq	#1,(a2,d2.w*2)
-	move.b	d2,(a1)+
-	bfextu	d1{4:4},d2
-	addq	#1,(a2,d2.w*2)
-	move.b	d2,(a1)+
-	bfextu	d1{8:4},d2
-	addq	#1,(a2,d2.w*2)
-	move.b	d2,(a1)+
-	bfextu	d1{12:4},d2
-	addq	#1,(a2,d2.w*2)
-	move.b	d2,(a1)+
-	bfextu	d1{16:4},d2
-	addq	#1,(a2,d2.w*2)
-	move.b	d2,(a1)+
-	bfextu	d1{20:4},d2
-	addq	#1,(a2,d2.w*2)
-	move.b	d2,(a1)+
-	bfextu	d1{24:4},d2
-	addq	#1,(a2,d2.w*2)
-	move.b	d2,(a1)+
-	bfextu	d1{28:4},d2
-	addq	#1,(a2,d2.w*2)
-	move.b	d2,(a1)+
+	move.b	(a0)+,d2 ; Two pixels.
+	move	(a2,d2.w*2),(a1)+
+	or		(a3,d2.w*2),d5
+
+	endr
+
+RIGHT_HALF set 16*4-4 ; The right half's line.
+
+	rept 4
+
+	move.b	RIGHT_HALF(a0),d2
+	move	(a2,d2.w*2),(a1)+
+	or		(a3,d2.w*2),d5
+
+RIGHT_HALF set RIGHT_HALF+1
+
+	endr
 
 	dbf		d7,.lines_loop1
+
+	; The registers of the colours the sprite uses: lowest in d2, highest in
+	; d3. They are the same for all its flips.
+
+	moveq	#14,d2
+	moveq	#-1,d3
+	moveq	#1,d0 ; Colour.
+
+.colors_loop:
+	btst	d0,d5
+	beq.s	.color_not_used
+
+	move	d0,d1
+	subq	#2,d1 ; Colour 3 and up: d1, ...
+	bpl.s	.register
+
+	moveq	#0,d1 ; Colours 1 and 2: d0.
+
+.register:
+	cmp		d1,d2
+	ble.s	.not_lowest
+
+	move	d1,d2
+
+.not_lowest:
+	cmp		d1,d3
+	bge.s	.color_not_used
+
+	move	d1,d3
+
+.color_not_used:
+	addq	#1,d0
+	cmp		#16,d0
+	bne.s	.colors_loop
+
+	moveq	#0,d1
+
+	tst		d3
+	bmi.s	.no_colors
+
+	moveq	#-1,d1 ; Registers d2 to d3 (bit 0 = d0).
+	addq	#1,d3
+	lsl.l	d3,d1
+	not.l	d1
+	moveq	#-1,d0
+	lsl.l	d2,d0
+	and		d0,d1
+	swap	d1
+	lsl		#2,d2
+	move	d2,d1
+
+.no_colors:
+	move.l	d1,palette_load
 
 	; Sprite mask for the DSP.
 
@@ -823,8 +775,6 @@ compile_sprite:
 
 	move.l	(sp),a0
 	jsr		convert_sprite_to_drawing_code
-	add.l	#16,a0
-	jsr		convert_sprite_to_restore_data
 
 	; Create horizontally flipped sprite.
 
@@ -850,8 +800,6 @@ compile_sprite:
 	move.l	(sp),a0
 	addq.l	#4,a0
 	jsr		convert_sprite_to_drawing_code
-	add.l	#16,a0
-	jsr		convert_sprite_to_restore_data
 
 	; Create horizontally and vertically flipped sprite.
 
@@ -876,8 +824,6 @@ compile_sprite:
 	move.l	(sp),a0
 	add.l	#12,a0
 	jsr		convert_sprite_to_drawing_code
-	add.l	#16,a0
-	jsr		convert_sprite_to_restore_data
 
 	; Create vertically flipped sprite.
 
@@ -903,11 +849,9 @@ compile_sprite:
 	move.l	(sp),a0
 	addq.l	#8,a0
 	jsr		convert_sprite_to_drawing_code
-	add.l	#16,a0
-	jsr		convert_sprite_to_restore_data
 
-	addq.l	#8,a0
-	move	sprite_mask_index,(a0) ; The DSP knows the sprite by its mask.
+	move.l	(sp),a0
+	move	sprite_mask_index,32(a0) ; The DSP knows the sprite by its mask.
 	addq	#1,sprite_count
 
 	cmp		#TOTAL_NUMBER_OF_SPRITES,sprite_count
@@ -1171,18 +1115,6 @@ compile_characters:
 
 	dbf		d6,.clear_loop
 
-	; Clear color count table.
-
-	lea		sprite_colors_count+16*2,a2
-	clr.l	-(a2)
-	clr.l	-(a2)
-	clr.l	-(a2)
-	clr.l	-(a2)
-	clr.l	-(a2)
-	clr.l	-(a2)
-	clr.l	-(a2)
-	clr.l	-(a2)
-
 	move.l	(sp),a0
 
 	; Decode character graphics.
@@ -1209,7 +1141,12 @@ compile_characters:
 	add.b	d3,d3
 	addx	d4,d4
 
-	addq	#1,(a2,d4.w*2)
+	cmp		#3,d4 ; As in pixel_pairs.
+	bcs.s	.pixel
+
+	add		#$c1-3,d4
+
+.pixel:
 	move.b	d4,(a1)+
 
 	dbf		d5,.pixels_loop
@@ -1221,9 +1158,9 @@ compile_characters:
 	; Create normal sprite.
 
 	move.l	(sp),a0
+	move	d7,-(sp)
 	jsr		convert_sprite_to_drawing_code
-	addq.l	#4,a0
-	jsr		convert_sprite_to_restore_data
+	move	(sp)+,d7
 
 	add.l	#4*8,(sp)
 
@@ -1817,7 +1754,7 @@ process_sprite_infos:
 
 .entry_set:
 	move.l	d2,a6
-	move.l	16(a5),(a4)+ ; Sprite restore address.
+	addq.l	#4,a4 ; Unused.
 
 	dbf		d7,.loop
 
@@ -1835,7 +1772,7 @@ process_sprite_infos:
 	move.l	a4,(a4)+ ; Screen address: not 0, which ends the list.
 	move.l	a4,(a4)+
 	move.l	#no_sprite,(a4)+
-	move.l	#no_sprite,(a4)+
+	addq.l	#4,a4
 
 .next_filler:
 	dbf		d0,.filler
@@ -2094,10 +2031,6 @@ draw_sprites:
 	bne		.loop
 
 .end:
-
-;	move.l	work_sprite_infos_address_old,d0 ; Fixme!
-;	move.l	work_sprite_infos_address_new,work_sprite_infos_address_old
-;	move.l	d0,work_sprite_infos_address_new
 
 	movem.l	(sp)+,d0-a6
 
@@ -2775,66 +2708,6 @@ show_picture:
 
 ; ------------------------------------------------------------------------------
 
-clear_sprites:
-	movem.l	d0-a6,-(sp)
-
-	move.l	work_sprite_infos_address_old,a3
-	lea		background_image,a4
-	move.l	work_screen_address,d1
-	
-	bra		.start
-
-.loop:
-	addq.l	#8,a3
-	move.l	(a3)+,a0
-	
-	move.l	d0,a2
-	sub.l	d1,d0
-	lea		(a4,d0.l),a1
-
-	bra		.jump
-	
-.sprite_loop:
-	add		d0,a1
-	add		d0,a2
-	
-	move	(a0)+,d0
-	jmp		.jump(pc,d0.w)
-
-	move	(a1)+,(a2)+
-	move	(a1)+,(a2)+
-	move	(a1)+,(a2)+
-	move	(a1)+,(a2)+
-	move	(a1)+,(a2)+
-	move	(a1)+,(a2)+
-	move	(a1)+,(a2)+
-	move	(a1)+,(a2)+
-	move	(a1)+,(a2)+
-	move	(a1)+,(a2)+
-	move	(a1)+,(a2)+
-	move	(a1)+,(a2)+
-	move	(a1)+,(a2)+
-	move	(a1)+,(a2)+
-	move	(a1)+,(a2)+
-	move	(a1)+,(a2)+
-
-.jump:
-	move	(a0)+,d0
-	bpl		.sprite_loop
-	
-.start:
-	move.l	(a3)+,d0
-	bne		.loop
-
-	move.l	work_sprite_infos_address_old,a0	
-	clr.l	(a0)
-	
-	movem.l	(sp)+,d0-a6
-
-	rts
-
-; ------------------------------------------------------------------------------
-
 graphics_engine:
 	move.l	next_graphics_routine,-(sp)
 	rts
@@ -3083,17 +2956,61 @@ background_image_filename:
 next_graphics_routine:
 	dc.l	process_sprite_infos
 	
-display_sprite_infos_address_new:
-	dc.l	sprite_infos1
+; Two pixels of the game's sprite data (a byte) as bytes of sprite_matrix: 0 for
+; a transparent pixel, 1 and 2 for the colours 1 and 2, and for the colours 3-15
+; the low byte of "move.w rx,(a6)+" ($3cc1-$3ccd), which is negative
+; (convert_sprite_to_drawing_code).
 
-display_sprite_infos_address_old:
-	dc.l	sprite_infos2
+pixel_pairs:
+PIXEL_PAIRS	macro
+	dc.b	\1,0,\1,1,\1,2,\1,$c1,\1,$c2,\1,$c3,\1,$c4,\1,$c5
+	dc.b	\1,$c6,\1,$c7,\1,$c8,\1,$c9,\1,$ca,\1,$cb,\1,$cc,\1,$cd
+	endm
+
+	PIXEL_PAIRS	0
+	PIXEL_PAIRS	1
+	PIXEL_PAIRS	2
+	PIXEL_PAIRS	$c1
+	PIXEL_PAIRS	$c2
+	PIXEL_PAIRS	$c3
+	PIXEL_PAIRS	$c4
+	PIXEL_PAIRS	$c5
+	PIXEL_PAIRS	$c6
+	PIXEL_PAIRS	$c7
+	PIXEL_PAIRS	$c8
+	PIXEL_PAIRS	$c9
+	PIXEL_PAIRS	$ca
+	PIXEL_PAIRS	$cb
+	PIXEL_PAIRS	$cc
+	PIXEL_PAIRS	$cd
+
+; Their colours, a bit each.
+
+color_pairs:
+COLOR_PAIRS	macro
+	dc.w	\1|$1,\1|$2,\1|$4,\1|$8,\1|$10,\1|$20,\1|$40,\1|$80
+	dc.w	\1|$100,\1|$200,\1|$400,\1|$800,\1|$1000,\1|$2000,\1|$4000,\1|$8000
+	endm
+
+	COLOR_PAIRS	$1
+	COLOR_PAIRS	$2
+	COLOR_PAIRS	$4
+	COLOR_PAIRS	$8
+	COLOR_PAIRS	$10
+	COLOR_PAIRS	$20
+	COLOR_PAIRS	$40
+	COLOR_PAIRS	$80
+	COLOR_PAIRS	$100
+	COLOR_PAIRS	$200
+	COLOR_PAIRS	$400
+	COLOR_PAIRS	$800
+	COLOR_PAIRS	$1000
+	COLOR_PAIRS	$2000
+	COLOR_PAIRS	$4000
+	COLOR_PAIRS	$8000
 
 work_sprite_infos_address_new:
 	dc.l	sprite_infos3
-
-work_sprite_infos_address_old:
-	dc.l	sprite_infos4
 
 free_compiled_objects_address:
 	dc.l	compiled_objects
@@ -3259,16 +3176,7 @@ restore_background_address: ; Where the next list of restore runs starts.
 restore_screen_address:
 	ds.l	1
 
-sprite_infos1: ; screen_address, palette_address, sprite_draw_address, sprite_clear_address.
-	ds.l	512*4+1
-
-sprite_infos2: ; screen_address, palette_address, sprite_draw_address, sprite_clear_address.
-	ds.l	512*4+1
-
-sprite_infos3: ; screen_address, palette_address, sprite_draw_address, sprite_clear_address.
-	ds.l	512*4+1
-
-sprite_infos4: ; screen_address, palette_address, sprite_draw_address, sprite_clear_address.
+sprite_infos3: ; screen_address, palette_address, sprite_draw_address, unused.
 	ds.l	512*4+1
 
 emulated_sprite_infos1:
@@ -3337,17 +3245,17 @@ translated_palette_source: ; The game's palette as translate_palettes last saw i
 translated_palettes:
 	ds.l	16*16
 
-compiled_objects:
-	ds.b	$300000
+compiled_objects: ; The game's sprites and characters take 2,153,298 bytes.
+	ds.b	$280000
 
-sprite_colors_count:
-	ds		16
+palette_load: ; The sprite's colours: registers as in movem.l, then their offset; 0 = none.
+	ds.l	1
 
 compiling_characters: ; convert_sprite_to_drawing_code makes only the drawing entry.
 	ds.b	1
 	even
 
-sprite_matrix:
+sprite_matrix: ; A byte a pixel, see pixel_pairs.
 	ds.b	16*16
 
 sprite_mask_bitmap:

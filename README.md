@@ -43,7 +43,7 @@ sources here may be newer than the release.
 ## Running
 
 You need a Falcon030 with 14 MB of RAM and either an RGB monitor or a TV (50 Hz) or a VGA monitor (60 Hz); the
-picture is 256 x 240 either way.  4 MB is not enough: the game needs about 12 MB, and about 5.4 MB of that has to
+picture is 256 x 240 either way.  4 MB is not enough: the game needs about 11.5 MB, and about 5.4 MB of that has to
 be the Falcon's own ST-RAM, because the screens and the sound samples can only live there.  Fast RAM is used for the
 rest if the machine has any, though that has only been tried in the emulator.
 
