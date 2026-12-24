@@ -90970,7 +90970,17 @@ _start:
 
 	move.l  A1,D1                                   ; 0005A874 2209
 	addq.l  #$1,D1                                  ; 0005A876 5281
+
+	ifd __ATARI__
+
+	and.l	#$fffffffe,d1 ; All 32 bits: with Fast-RAM the program's end lies above the 68000's 24.
+
+	else
+
 	and.l   #%00000000111111111111111111111110,D1   ; 0005A878 C2BC 00FF FFFE
+
+	endif
+
 	add.l   #$400,D1                                ; 0005A87E D2BC 0000 0400
 	move.l  D1,LONG_000AB34E                        ; 0005A884 23C1 000A B34E
 
