@@ -10708,6 +10708,16 @@ L_000255C0:
 	bra.w   CONFIG_MODE_LOOP                              ; 000255D4 6000 FC2A
 
 L_000255D8:
+	ifd __ATARI__
+
+	; XSP_VERTICAL stays off: it turns the sprite patterns in memory, but here
+	; they hold the addresses of their drawing code (atari/graphics.s,
+	; compile_sprite), and that code draws upright.
+
+	bra.w   CONFIG_MODE_LOOP
+
+	else
+
 	cmp.w   #$1,D3                                  ; 000255D8 B67C 0001
 	bne.w   CONFIG_MODE_LOOP                              ; 000255DC 6600 FC22
 
@@ -10740,6 +10750,8 @@ L_0002561C:
 	addq.w  #$4,A7                                  ; 00025622 584F
 
 	bra.w   CONFIG_MODE_LOOP                              ; 00025624 6000 FBDA
+
+	endif
 
 L_00025628:
 	cmp.w   #$1,D3                                  ; 00025628 B67C 0001

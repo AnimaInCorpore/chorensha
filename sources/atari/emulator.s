@@ -515,6 +515,9 @@ trap_f_handler:
 
 	clr		$ffff8900.w
 
+	tst.l	d2 ; A number without a sample (the menu's PCM PLAY)?
+	beq.s	.no_sample
+
 	; The samples were converted to 16-bit stereo at 24585 Hz on loading
 	; (convert_pcm_sample); the DMA plays them into the DSP.
 
@@ -535,6 +538,7 @@ trap_f_handler:
 
 	move	#1,$ffff8900.w
 
+.no_sample:
 	movem.l	(sp)+,d0-d2/a0-a2
 
 	clr.l	d0

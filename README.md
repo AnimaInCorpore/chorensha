@@ -27,6 +27,8 @@ What is still missing or unproven:
 - The music and the sound effects are new in this release and have only been heard in the emulator.
 - The background scrolls in one layer only, and not sideways.
 - The bottom 16 lines of the X68000's picture are not shown.
+- In the CONFIG menu, XSP_VERTICAL (for a monitor on its side) stays off, because the sprites' drawing code is made
+  upright.  SCREEN, XSP MODE and START SELECT are for X68000 hardware and change nothing here.
 - A 68030 is needed: the game does not run on a 68040 or on a CT60's 68060 (see [Running](#running)).
 
 The same sources still build the original X68000 program, and the build compares it with the original byte for byte.
