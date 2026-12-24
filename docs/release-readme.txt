@@ -16,7 +16,7 @@ What you need
 A Falcon030 with 14 MB of RAM, and an RGB monitor or a TV (50 Hz) or a VGA monitor (60 Hz).  The picture is
 256 x 240 either way.  4 MB is not enough: of the memory the game needs, about 5.4 MB has to be the Falcon's
 own ST-RAM, because the screens and the sound samples can only live there.  Fast RAM is used for the rest if
-the machine has any, though that has not been tried yet.
+the machine has any, though that has only been tried in the emulator.
 
 A 68030 is required.  The game will not run on a 68040 or on a CT60's 68060: it uses an addressing mode and an
 instruction those chips dropped, and it writes its own drawing code as it loads without clearing the caches
@@ -28,10 +28,12 @@ Starting it
 
 Put SZ2.TOS, DSPRITE.LOD and the four ..._DAT folders together in one folder on a hard disk or a GEMDOS drive,
 and start SZ2.TOS from the desktop.  The info screen waits for a key.  The title menu's EXIT returns to the
-desktop.
+desktop.  If the game cannot run (another machine, too little memory, a missing file), it says why and returns
+to the desktop.
 
 Keyboard:   cursor keys  move           Left Shift  button 1           Control  button 2
-Joystick:   joystick port 1 moves; the right mouse button is button 2
+Joystick:   joystick port 1 moves, its fire button is button 2
+Mouse:      left button 1, right button 2
 Jaguar pad: in the Falcon's enhanced joystick port A: D-pad move, B button 1, A button 2
 
 

@@ -45,7 +45,7 @@ sources here may be newer than the release.
 You need a Falcon030 with 14 MB of RAM and either an RGB monitor or a TV (50 Hz) or a VGA monitor (60 Hz); the
 picture is 256 x 240 either way.  4 MB is not enough: the game needs about 12 MB, and about 5.4 MB of that has to
 be the Falcon's own ST-RAM, because the screens and the sound samples can only live there.  Fast RAM is used for the
-rest if the machine has any, though that has not been tried yet.
+rest if the machine has any, though that has only been tried in the emulator.
 
 A 68030 is required.  The game will not run on a 68040 or on a CT60's 68060: it uses an addressing mode and an
 instruction those chips dropped, and it writes its own drawing code as it loads without clearing the caches
@@ -53,11 +53,13 @@ afterwards, which only the 68030's smaller and simpler caches make safe.
 
 Put `SZ2.TOS`, `DSPRITE.LOD` and the four data folders together in one folder on a hard disk or a GEMDOS drive, and
 start `SZ2.TOS` from the desktop.  The info screen waits for a key, and the title menu's EXIT returns to the desktop.
+If the game cannot run (another machine, too little memory, a missing file), it says why and returns to the desktop.
 
 | Input | |
 |---|---|
 | Keyboard | cursor keys move, Left Shift button 1, Control button 2 |
-| Joystick | joystick port 1 moves; the right mouse button is button 2 |
+| Joystick | joystick port 1 moves, its fire button is button 2 |
+| Mouse | left button 1, right button 2 |
 | Jaguar pad | in the enhanced joystick port A: D-pad moves, B button 1, A button 2 |
 
 ## How it works
@@ -95,8 +97,17 @@ Three scripts build both the X68000 program and the Falcon port, run from the re
 `build.sh` and `build_win.sh` for macOS, Linux and Windows.  The 68000 code is assembled with vasm and linked with
 vlink, both in `tools/`.  The DSP code needs Motorola's ASM56000: the Windows build in `tools/`, or a native rebuild
 next to this checkout, which is what `build_mac.sh` uses.  The X68000 program needs the Human68k linker in `tools/`,
-which is a Windows program and runs under wine on macOS.  The Falcon build lands in `binaries/atari/`, beside the
-game's data folders, and that folder is what a release is made from.
+which is a Windows program and runs under wine on macOS; without it only the Falcon port is built.  The Falcon build
+lands in `binaries/atari/`, beside the game's data folders, and that folder is what a release is made from.
+
+The scripts share `tools/build_common.sh`, which stops at the first error.  With Python 3 it also checks the DSP
+listing and compares the X68000 program with the original.  On Windows, run `build_win.sh` from Git Bash, MSYS2 or
+Cygwin.  The vasm and vlink in `tools/` are Cygwin programs there and need its `cygwin1.dll`; the variables `VASM` and
+`VLINK` name other builds of them, on every system:
+
+```sh
+VASM=/c/vasm/vasmm68k_mot.exe VLINK=/c/vlink/vlink.exe sh build_win.sh
+```
 
 Hatari would not start the program from a path in our runs, so copy it into an `AUTO` folder on an emulated drive:
 
